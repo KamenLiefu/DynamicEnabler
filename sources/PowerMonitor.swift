@@ -151,6 +151,7 @@ final class PowerMonitor {
             guard let self, self.started else { return }
             self.emit(PowerMonitor.readState())
         }
+        timer.tolerance = 0.15
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }

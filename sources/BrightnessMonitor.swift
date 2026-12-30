@@ -50,9 +50,10 @@ final class BrightnessMonitor {
         started = true
         displayID = DisplayEnvironment.preferredBrightnessDisplayID()
         lastBrightness = readRaw() ?? -1
-        let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.3, repeats: true) { [weak self] _ in
             self?.poll()
         }
+        timer.tolerance = 0.08
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }

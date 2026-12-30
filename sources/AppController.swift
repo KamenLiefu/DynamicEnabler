@@ -66,6 +66,8 @@ final class AppController: NSObject {
     private var stateTicks = 0
     private var didAutoPromptPermissions = false
     private var lastProjectionActive = false
+    private var pollInterval: TimeInterval = 0.10
+    private var globalMouseMonitor: Any?
 
     private var hoverHotEnteredAt: Date? = nil
     private var hoverExpandEnteredAt: Date? = nil
@@ -83,6 +85,9 @@ final class AppController: NSObject {
         model.screenInfos = ScreenGeometry.currentScreens()
         model.setEnabled(true)
         windowManager = IslandWindowManager(model: model)
+        windowManager.onMouseEvent = { [weak self] event in
+            self?.handleIslandMouseEvent(event)
+        }
 
         // 启动时写入默认布局/显示设置，便于状态查询
         Settings.layout = model.layout
@@ -219,21 +224,17 @@ final class AppController: NSObject {
             guard let self else { return }
             self.model.tick()
             self.stateTicks += 1
-            if self.stateTicks >= 16 {
+            if self.stateTicks >= 40 {
                 self.stateTicks = 0
                 StateFile.write(model: self.model)
             }
         }
+        tick.tolerance = 0.04
         RunLoop.main.add(tick, forMode: .common)
         tickTimer = tick
 
-        let poll = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.pollMouse()
-            self.model.advanceAnimation()
-        }
-        RunLoop.main.add(poll, forMode: .common)
-        pollTimer = poll
+        installGlobalMouseMonitor()
+        installPollTimer(interval: 0.10)
 
         screenObserver = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                                object: nil,
@@ -295,6 +296,10 @@ final class AppController: NSObject {
         tickTimer = nil
         pollTimer?.invalidate()
         pollTimer = nil
+        if let monitor = globalMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            globalMouseMonitor = nil
+        }
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
             activityToken = nil
@@ -727,11 +732,78 @@ final class AppController: NSObject {
 
     // MARK: - 鼠标轮询（无需辅助功能权限）
 
+    /// 全局鼠标事件监听：快速轻点/拖动在任意位置立即生效（与轮询互补）
+    private func installGlobalMouseMonitor() {
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            guard let self else { return }
+            let down: Bool
+            switch event.type {
+            case .leftMouseDown, .leftMouseDragged:
+                down = true
+            case .leftMouseUp:
+                down = false
+            default:
+                return
+            }
+            let point = NSEvent.mouseLocation
+            let handle = {
+                self.processMouse(at: point, buttonsDown: down, now: Date())
+                if down { self.refreshPollCadence() }
+            }
+            if Thread.isMainThread { handle() } else { DispatchQueue.main.async(execute: handle) }
+        }
+    }
+
+    /// 面板事件直通：轻点/快速拖动立即生效，不再依赖 50ms 轮询采样
+    private func handleIslandMouseEvent(_ event: NSEvent) {
+        guard let window = event.window, window is IslandPanel else { return }
+        let point = window.convertPoint(toScreen: event.locationInWindow)
+        let down: Bool
+        switch event.type {
+        case .leftMouseDown, .leftMouseDragged:
+            down = true
+        case .leftMouseUp:
+            down = false
+        default:
+            return
+        }
+        processMouse(at: point, buttonsDown: down, now: Date())
+        if down { refreshPollCadence() }
+    }
+
+    private func installPollTimer(interval: TimeInterval) {
+        pollInterval = interval
+        pollTimer?.invalidate()
+        let poll = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            self.pollMouse()
+            self.model.advanceAnimation()
+            self.refreshPollCadence()
+        }
+        poll.tolerance = interval * 0.25
+        RunLoop.main.add(poll, forMode: .common)
+        pollTimer = poll
+    }
+
+    /// 自适应轮询间隔：后台隐藏时降低频率；可见、悬停或拖动时保持 50ms 流畅响应
+    private func refreshPollCadence() {
+        let interactive = dragControl != nil || mouseWasDown || activePress != nil
+            || model.presentation != .hidden || hoverInsidePanel
+            || hoverHotEnteredAt != nil || hoverExpandEnteredAt != nil
+        let target: TimeInterval = interactive ? 0.05 : 0.10
+        if abs(target - pollInterval) > 0.001 {
+            installPollTimer(interval: target)
+        }
+    }
+
     private func pollMouse() {
         let buttonsDown = NSEvent.pressedMouseButtons != 0
         let point = NSEvent.mouseLocation
+        processMouse(at: point, buttonsDown: buttonsDown, now: Date())
+    }
+
+    private func processMouse(at point: CGPoint, buttonsDown: Bool, now: Date) {
         let hit = windowManager.hitTest(point: point)
-        let now = Date()
         updateHoverState(point: point, buttonsDown: buttonsDown, now: now)
 
         let panels = windowManager.visiblePanels

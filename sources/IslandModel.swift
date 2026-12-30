@@ -207,16 +207,22 @@ final class IslandModel: ObservableObject {
     }
 
     func advanceAnimation() {
-        advanceMediaProgress(now: Date())
-        guard presentation != .hidden else { return }
+        let now = Date()
+        if presentation == .hidden {
+            // 隐藏到后台时仅约 1Hz 推进内部媒体进度，避免每 50ms 触发 SwiftUI 更新与定时器唤醒
+            guard media.hasInfo, media.isPlaying, now.timeIntervalSince(lastProgressUpdate) >= 1.0 else { return }
+            advanceMediaProgress(now: now, maxStep: 1.5)
+            return
+        }
+        advanceMediaProgress(now: now)
         animationPhase = (animationPhase + 0.05).truncatingRemainder(dividingBy: 1.0)
     }
 
-    private func advanceMediaProgress(now: Date) {
+    private func advanceMediaProgress(now: Date, maxStep: Double = 0.5) {
         let dt = now.timeIntervalSince(lastProgressUpdate)
         lastProgressUpdate = now
         guard media.hasInfo, media.isPlaying, media.duration > 0 else { return }
-        let step = min(max(dt, 0), 0.5) * max(media.rate, 0.1)
+        let step = min(max(dt, 0), maxStep) * max(media.rate, 0.1)
         guard step > 0 else { return }
         let next = min(media.duration, media.elapsed + step)
         if next > media.elapsed + 0.0001 {
@@ -497,7 +503,7 @@ final class IslandModel: ObservableObject {
     func previewSeek(to seconds: Double) {
         guard media.hasInfo, media.duration > 0 else { return }
         media.elapsed = max(0, min(media.duration, seconds))
-        mediaSeekHoldUntil = Date().addingTimeInterval(0.8)
+        mediaSeekHoldUntil = Date().addingTimeInterval(1.0)
         mediaPlayHoldUntil = nil
         lastProgressUpdate = Date()
     }
@@ -506,7 +512,8 @@ final class IslandModel: ObservableObject {
         guard media.hasInfo, media.duration > 0 else { return }
         let target = max(0, min(media.duration, seconds))
         media.elapsed = target
-        mediaSeekHoldUntil = Date().addingTimeInterval(0.9)
+        // 给播放器更长的生效窗口，避免媒体信息尚未刷新时把进度条拉回旧位置
+        mediaSeekHoldUntil = Date().addingTimeInterval(1.8)
         mediaPlayHoldUntil = nil
         lastProgressUpdate = Date()
         mediaSeekHandler?(target)

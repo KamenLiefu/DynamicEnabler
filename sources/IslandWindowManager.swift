@@ -5,6 +5,7 @@ final class IslandTransitionState: ObservableObject {
     @Published var entered = false
     @Published var flash = false
     @Published var iconPopped = false
+    @Published var jellyProgress: CGFloat = 1
 }
 
 final class WindowSpecStore: ObservableObject {
@@ -19,6 +20,7 @@ final class WindowSpecStore: ObservableObject {
 }
 
 final class IslandPanel: NSPanel {
+    var mouseEventHandler: ((NSEvent) -> Void)?
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
 
@@ -43,6 +45,16 @@ final class IslandPanel: NSPanel {
         let statusLevel = Int(CGWindowLevelForKey(.statusWindow))
         level = NSWindow.Level(rawValue: statusLevel + 2)
     }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .leftMouseDown, .leftMouseDragged, .leftMouseUp:
+            mouseEventHandler?(event)
+        default:
+            break
+        }
+        super.sendEvent(event)
+    }
 }
 
 final class IslandHostingView<Content: View>: NSHostingView<Content> {
@@ -50,6 +62,7 @@ final class IslandHostingView<Content: View>: NSHostingView<Content> {
 }
 
 final class IslandWindowManager {
+    var onMouseEvent: ((NSEvent) -> Void)?
     private let model: IslandModel
     private var panels: [CGDirectDisplayID: IslandPanel] = [:]
     private var stores: [CGDirectDisplayID: WindowSpecStore] = [:]
@@ -91,6 +104,9 @@ final class IslandWindowManager {
             } else {
                 let store = WindowSpecStore(spec: spec)
                 let panel = IslandPanel(frame: spec.frame)
+                panel.mouseEventHandler = { [weak self] event in
+                    self?.onMouseEvent?(event)
+                }
                 let hosting = IslandHostingView(rootView: IslandView(model: model, store: store))
                 hosting.wantsLayer = true
                 hosting.layer?.backgroundColor = NSColor.clear.cgColor

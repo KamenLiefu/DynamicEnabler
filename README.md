@@ -28,7 +28,7 @@
 
 本软件完全无病毒、纯用户态实现，不需要修改 SIP，SIP 保持开启即可使用。
 
-1. 双击打开 `dist/DynamicEnabler-0.0.2.dmg`。
+1. 双击打开 `dist/DynamicEnabler-0.0.3.dmg`。
 2. 将 `DynamicEnabler.app` 拖到右侧 `Applications`（应用程序）文件夹。
 3. 在“应用程序”中打开 DynamicEnabler。首次打开时若缺少权限，应用会自动弹出授权提示，按指引授予“辅助功能”和“完全磁盘访问权限”即可；授权后无需重启，几秒内自动生效。
 
@@ -38,7 +38,7 @@
 
 ```bash
 cd DynamicEnabler
-bash package_dmg.sh                       # 构建并生成 dist/DynamicEnabler-0.0.2.dmg
+bash package_dmg.sh                       # 构建并生成 dist/DynamicEnabler-0.0.3.dmg
 ```
 
 ```bash

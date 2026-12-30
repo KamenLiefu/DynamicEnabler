@@ -165,6 +165,29 @@ func presentationKey(_ p: IslandPresentation) -> String {
     }
 }
 
+/// 消息弹窗果冻效果：阻尼正弦 squash & stretch + 轻微旋转摆动
+struct JellyEffect: GeometryEffect {
+    var progress: CGFloat
+    var animatableData: CGFloat {
+        get { progress }
+        set { progress = newValue }
+    }
+
+    func effectValue(size: CGSize) -> ProjectionTransform {
+        let t = max(0, min(1, progress))
+        guard t < 0.999 else { return ProjectionTransform(.identity) }
+        let decay = exp(-5.2 * t)
+        let squash = 0.16 * decay * sin(t * .pi * 7.0)
+        let rotate = 0.012 * decay * sin(t * .pi * 5.0)
+        let anchorX = size.width * 0.5
+        var transform = CGAffineTransform(translationX: anchorX, y: 0)
+        transform = transform.rotated(by: rotate)
+        transform = transform.scaledBy(x: 1 + squash, y: 1 - squash)
+        transform = transform.translatedBy(x: -anchorX, y: 0)
+        return ProjectionTransform(transform)
+    }
+}
+
 struct IslandView: View {
     @ObservedObject var model: IslandModel
     @ObservedObject var store: WindowSpecStore
@@ -177,7 +200,8 @@ struct IslandView: View {
     }
 
     private func key(for spec: WindowSpec) -> String {
-        "\(presentationKey(spec.presentation))-\(spec.expandedKind?.rawValue ?? "-")-\(Int(spec.size.width))x\(Int(spec.size.height))"
+        let notificationID = spec.expandedKind == .notification ? (model.notifications.first?.id ?? "") : ""
+        return "\(presentationKey(spec.presentation))-\(spec.expandedKind?.rawValue ?? "-")-\(Int(spec.size.width))x\(Int(spec.size.height))-\(notificationID)"
     }
 
     private func triggerFlash(for spec: WindowSpec) {
@@ -185,6 +209,18 @@ struct IslandView: View {
         transition.flash = false
         withAnimation(.easeOut(duration: 0.75)) {
             transition.flash = true
+        }
+    }
+
+    private func triggerJelly(for spec: WindowSpec) {
+        guard spec.presentation == .expanded, spec.expandedKind == .notification else { return }
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            transition.jellyProgress = 0
+        }
+        withAnimation(.easeOut(duration: 0.9)) {
+            transition.jellyProgress = 1
         }
     }
 
@@ -238,18 +274,29 @@ struct IslandView: View {
                 .allowsHitTesting(false)
         )
         .overlay(shape.stroke(Color.white.opacity(0.07), lineWidth: 0.6))
-        .scaleEffect(entered ? 1 : 0.88, anchor: .top)
+        .scaleEffect(x: entered ? 1 : (isNotification ? 0.82 : 0.88),
+                     y: entered ? 1 : (isNotification ? 0.64 : 0.88),
+                     anchor: .top)
         .opacity(entered ? 1 : 0)
         .offset(y: entered ? 0 : -12)
+        .modifier(JellyEffect(progress: isNotification ? transition.jellyProgress : 1))
         .onAppear {
             transition.entered = false
-            withAnimation(.spring(response: 0.44, dampingFraction: 0.70)) {
-                transition.entered = true
+            if isNotification {
+                withAnimation(.interpolatingSpring(mass: 0.9, stiffness: 190, damping: 8.5, initialVelocity: 2.5)) {
+                    transition.entered = true
+                }
+            } else {
+                withAnimation(.spring(response: 0.44, dampingFraction: 0.70)) {
+                    transition.entered = true
+                }
             }
             triggerFlash(for: spec)
+            triggerJelly(for: spec)
         }
         .onChange(of: contentKey) { _ in
             triggerFlash(for: spec)
+            triggerJelly(for: spec)
         }
         .coordinateSpace(name: "islandRoot")
         .onPreferenceChange(ControlFramePreferenceKey.self) { frames in
@@ -1087,9 +1134,10 @@ struct NotificationExpandedView: View {
                 .scaleEffect(iconPopped ? 1 : 0.55)
                 .opacity(iconPopped ? 1 : 0)
                 .rotationEffect(.degrees(iconPopped ? 0 : -10))
+                .scaleEffect(x: iconPopped ? 1 : 0.5, y: iconPopped ? 1 : 0.72)
                 .onAppear {
                     transition.iconPopped = false
-                    withAnimation(.spring(response: 0.46, dampingFraction: 0.52).delay(0.06)) {
+                    withAnimation(.interpolatingSpring(mass: 0.8, stiffness: 230, damping: 7.5, initialVelocity: 2).delay(0.06)) {
                         transition.iconPopped = true
                     }
                 }

@@ -146,7 +146,8 @@ final class NotificationMonitor {
         queue.async { [weak self] in
             guard let self else { return }
             let source = DispatchSource.makeTimerSource(queue: self.queue)
-            source.schedule(deadline: .now(), repeating: 0.25, leeway: .milliseconds(20))
+            // 主路径由辅助功能实时读取横幅；数据库作为回退与去重，降低轮询频率以节省 CPU
+            source.schedule(deadline: .now(), repeating: 0.8, leeway: .milliseconds(100))
             source.setEventHandler { [weak self] in
                 self?.poll()
             }
@@ -302,7 +303,7 @@ final class NotificationMonitor {
         let from = hasJoin
             ? "FROM record r LEFT JOIN app a ON a.app_id = r.app_id"
             : "FROM record r"
-        let listSQL = "SELECT \(fields.joined(separator: ", ")) \(from) ORDER BY r.rowid DESC LIMIT 30"
+        let listSQL = "SELECT \(fields.joined(separator: ", ")) \(from) ORDER BY r.rowid DESC LIMIT 60"
         let dataSQL = "SELECT r.data FROM record r WHERE r.rowid = ? LIMIT 1"
         return QuerySchema(listSQL: listSQL, dataSQL: dataSQL)
     }

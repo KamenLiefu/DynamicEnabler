@@ -29,9 +29,10 @@ final class MediaController {
             self?.send(String(format: "seek %.3f", seconds))
         }
         launchBridge()
-        let timer = Timer(timeInterval: 0.25, repeats: true) { [weak self] _ in
+        let timer = Timer(timeInterval: 0.40, repeats: true) { [weak self] _ in
             self?.poll()
         }
+        timer.tolerance = 0.08
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
     }

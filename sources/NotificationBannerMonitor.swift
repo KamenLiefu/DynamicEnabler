@@ -2,7 +2,7 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// 通过辅助功能（Accessibility）直接读取系统通知横幅。
+/// 通过辅助功能（Accessibility）直接读取系统通知横幅，并立即收起原生横幅。
 /// macOS 通知中心会在横幅出现约 5 秒后才把记录写入数据库，
 /// 因此实时同步需要直接读取横幅内容，数据库只作为无权限时的回退与内容校验。
 final class NotificationBannerMonitor {
@@ -17,13 +17,18 @@ final class NotificationBannerMonitor {
         let description: String
     }
 
+    private struct BannerCandidate {
+        let data: BannerData
+        let element: AXUIElement
+    }
+
     private struct ResolvedApp {
         let bundleIdentifier: String
         let name: String
         let icon: NSImage?
     }
 
-    private let queue = DispatchQueue(label: "local.dynamic-island.banner-ax", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "local.dynamic-island.banner-ax", qos: .utility)
     private var timer: DispatchSourceTimer?
     private var lastTrusted: Bool?
     private var ncPID: pid_t = 0
@@ -31,16 +36,30 @@ final class NotificationBannerMonitor {
     private var seenBanners: [String: Date] = [:]
     private var historyBannerIDs = Set<String>()
     private var appCache: [String: ResolvedApp] = [:]
+    private var lastBannerActivityAt = Date.distantPast
 
     func start() {
         queue.async { [weak self] in
             guard let self else { return }
             let source = DispatchSource.makeTimerSource(queue: self.queue)
-            source.schedule(deadline: .now(), repeating: 0.08, leeway: .milliseconds(10))
-            source.setEventHandler { [weak self] in self?.poll() }
+            source.schedule(deadline: .now(), repeating: .never, leeway: .milliseconds(10))
+            source.setEventHandler { [weak self] in
+                self?.poll()
+                self?.scheduleNextPoll()
+            }
             self.timer = source
             source.resume()
         }
+    }
+
+    /// 自适应轮询：检测到通知后短时间内提高频率，空闲时降低频率以节省 CPU
+    private func scheduleNextPoll() {
+        guard let timer else { return }
+        let active = Date().timeIntervalSince(lastBannerActivityAt) < 2.5
+        let interval: TimeInterval = active ? 0.08 : 0.20
+        timer.schedule(deadline: .now() + interval,
+                       repeating: .never,
+                       leeway: active ? .milliseconds(10) : .milliseconds(45))
     }
 
     /// 将数据库里已存在的通知 UUID 作为历史记录，避免通知中心历史列表被当成新消息
@@ -96,27 +115,28 @@ final class NotificationBannerMonitor {
             return
         }
         for window in windows {
-            let subrole = stringAttribute(window, "AXSubrole")
-            let title = stringAttribute(window, "AXTitle")
-            guard subrole == "AXSystemDialog" || title == "Notification Center" else { continue }
-            for banner in findBanners(in: window, depth: 0) {
-                deliverIfNew(banner)
+            for candidate in findBanners(in: window, depth: 0) {
+                if deliverIfNew(candidate) {
+                    lastBannerActivityAt = Date()
+                    dismissNativeBanner(candidate.element, title: candidate.data.title)
+                }
             }
         }
     }
 
-    private func deliverIfNew(_ banner: BannerData) {
+    private func deliverIfNew(_ candidate: BannerCandidate) -> Bool {
+        let banner = candidate.data
         let now = Date()
         seenBanners = seenBanners.filter { now.timeIntervalSince($0.value) < 120 }
         let normalizedID = normalizeBannerID(banner.id)
-        if historyBannerIDs.contains(normalizedID) { return }
-        if seenBanners[banner.id] != nil { return }
+        if historyBannerIDs.contains(normalizedID) { return false }
+        if seenBanners[banner.id] != nil { return false }
         seenBanners[banner.id] = now
         historyBannerIDs.insert(normalizedID)
 
         let appName = parseAppName(description: banner.description, title: banner.title)
         let resolved = resolveApp(appName)
-        let title = banner.title.isEmpty ? "新消息" : banner.title
+        let title = banner.title.isEmpty ? (banner.subtitle.isEmpty ? "新消息" : banner.subtitle) : banner.title
         let item = NotificationItem(id: "ax-\(banner.id)",
                                     bundleIdentifier: resolved.bundleIdentifier,
                                     appName: resolved.name,
@@ -128,16 +148,20 @@ final class NotificationBannerMonitor {
         DispatchQueue.main.async { [weak self] in
             self?.onNotification?(item)
         }
+        return true
     }
 
-    private func findBanners(in element: AXUIElement, depth: Int) -> [BannerData] {
-        if depth > 10 { return [] }
-        if stringAttribute(element, "AXSubrole") == "AXNotificationCenterBanner" {
-            if let banner = parseBanner(element) { return [banner] }
+    private func findBanners(in element: AXUIElement, depth: Int) -> [BannerCandidate] {
+        if depth > 12 { return [] }
+        let subrole = stringAttribute(element, "AXSubrole")
+        if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" {
+            if let banner = parseBanner(element) {
+                return [BannerCandidate(data: banner, element: element)]
+            }
             return []
         }
         guard let children = attribute(element, "AXChildren") as? [AXUIElement] else { return [] }
-        var result: [BannerData] = []
+        var result: [BannerCandidate] = []
         for child in children {
             result.append(contentsOf: findBanners(in: child, depth: depth + 1))
         }
@@ -150,17 +174,24 @@ final class NotificationBannerMonitor {
         var title = ""
         var subtitle = ""
         var body = ""
+        var fallbackTexts: [String] = []
 
         func collect(_ el: AXUIElement, depth: Int) {
-            if depth > 3 { return }
+            if depth > 4 { return }
             if stringAttribute(el, "AXRole") == "AXStaticText" {
                 let id = stringAttribute(el, "AXIdentifier")
-                let value = stringAttribute(el, "AXValue")
-                switch id {
-                case "title": title = value
-                case "subtitle": subtitle = value
-                case "body": body = value
-                default: break
+                let value = stringAttribute(el, "AXValue").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !value.isEmpty {
+                    switch id {
+                    case "title":
+                        if title.isEmpty { title = value }
+                    case "subtitle":
+                        if subtitle.isEmpty { subtitle = value }
+                    case "body":
+                        if body.isEmpty { body = value }
+                    default:
+                        fallbackTexts.append(value)
+                    }
                 }
             }
             if let children = attribute(el, "AXChildren") as? [AXUIElement] {
@@ -168,6 +199,15 @@ final class NotificationBannerMonitor {
             }
         }
         collect(element, depth: 0)
+
+        // 某些系统通知不使用 title/subtitle/body 标识，按顺序回退填充
+        if title.isEmpty && !fallbackTexts.isEmpty { title = fallbackTexts.removeFirst() }
+        if subtitle.isEmpty && !fallbackTexts.isEmpty { subtitle = fallbackTexts.removeFirst() }
+        if body.isEmpty && !fallbackTexts.isEmpty { body = fallbackTexts.joined(separator: " ") }
+        if title.isEmpty {
+            let elementTitle = stringAttribute(element, "AXTitle").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !elementTitle.isEmpty { title = elementTitle }
+        }
 
         if title.isEmpty && subtitle.isEmpty && body.isEmpty && desc.isEmpty { return nil }
         let stableID: String
@@ -179,6 +219,63 @@ final class NotificationBannerMonitor {
         }
         return BannerData(id: stableID, title: title, subtitle: subtitle, body: body, description: desc)
     }
+
+    // MARK: - 收起原生横幅
+
+    private func dismissNativeBanner(_ element: AXUIElement, title: String) {
+        // 优先直接隐藏横幅元素，避免点击动作误打开原应用
+        let hideRC = AXUIElementSetAttributeValue(element, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+        if hideRC == .success {
+            Log.write("原生通知已隐藏: [\(title)]")
+            return
+        }
+        if let close = findCloseButton(in: element, depth: 0) {
+            let rc = AXUIElementPerformAction(close, kAXPressAction as CFString)
+            if rc == .success {
+                Log.write("原生通知已收起: [\(title)]")
+                return
+            }
+        }
+        // 仅尝试关闭类动作，绝不执行 AXPress（会打开原应用）
+        var actionNames: CFArray?
+        var names: [String] = []
+        if AXUIElementCopyActionNames(element, &actionNames) == .success,
+           let list = actionNames as? [String] {
+            names = list
+            for preferred in ["AXDismiss", "AXClose"] {
+                if list.contains(preferred),
+                   AXUIElementPerformAction(element, preferred as CFString) == .success {
+                    Log.write("原生通知已收起(\(preferred)): [\(title)]")
+                    return
+                }
+            }
+        }
+        Log.write("原生通知收起失败(rc=\(hideRC.rawValue) actions=\(names.joined(separator: ","))): [\(title)]")
+    }
+
+    private func findCloseButton(in element: AXUIElement, depth: Int) -> AXUIElement? {
+        if depth > 6 { return nil }
+        let subrole = stringAttribute(element, "AXSubrole")
+        let role = stringAttribute(element, "AXRole")
+        let ident = stringAttribute(element, "AXIdentifier").lowercased()
+        let desc = stringAttribute(element, "AXDescription").lowercased()
+        let title = stringAttribute(element, "AXTitle").lowercased()
+        if subrole == "AXCloseButton"
+            || ident.contains("close")
+            || desc.contains("关闭") || desc.contains("close")
+            || title.contains("关闭") || title.contains("close")
+            || (role == "AXButton" && (desc == "dismiss" || title == "dismiss")) {
+            return element
+        }
+        if let children = attribute(element, "AXChildren") as? [AXUIElement] {
+            for child in children {
+                if let found = findCloseButton(in: child, depth: depth + 1) { return found }
+            }
+        }
+        return nil
+    }
+
+    // MARK: - 应用解析
 
     private func parseAppName(description desc: String, title: String) -> String {
         let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
