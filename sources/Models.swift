@@ -65,6 +65,12 @@ enum ExpandedKind: String, Equatable, CaseIterable {
     case airdrop
     case notification
     case brightness
+    case call
+    case focus
+    case privacy
+    case airpods
+    case lowBattery
+    case hotspot
 
     var title: String {
         switch self {
@@ -78,6 +84,12 @@ enum ExpandedKind: String, Equatable, CaseIterable {
         case .airdrop: return "隔空投送"
         case .notification: return "通知"
         case .brightness: return "亮度"
+        case .call: return "通话"
+        case .focus: return "专注模式"
+        case .privacy: return "隐私指示"
+        case .airpods: return "AirPods"
+        case .lowBattery: return "低电量"
+        case .hotspot: return "个人热点"
         }
     }
 }
@@ -193,6 +205,68 @@ struct BatteryState: Equatable {
 
 struct RecordingState: Equatable {
     var startedAt: Date
+    var isDemo: Bool = false
+    var isPaused: Bool = false
+    var pausedAt: Date? = nil
+    var pausedDuration: TimeInterval = 0
+
+    func elapsed(at now: Date = Date()) -> TimeInterval {
+        if isPaused, let pausedAt {
+            return max(0, pausedAt.timeIntervalSince(startedAt) - pausedDuration)
+        }
+        return max(0, now.timeIntervalSince(startedAt) - pausedDuration)
+    }
+
+    mutating func setPaused(_ paused: Bool, now: Date = Date()) {
+        if paused == isPaused { return }
+        if paused {
+            isPaused = true
+            pausedAt = now
+        } else {
+            isPaused = false
+            if let pausedAt {
+                pausedDuration += max(0, now.timeIntervalSince(pausedAt))
+            }
+            pausedAt = nil
+        }
+    }
+}
+
+struct CallState: Equatable {
+    enum Phase: Equatable {
+        case incoming
+        case active
+    }
+
+    var appName: String
+    var bundleID: String
+    var caller: String
+    var callType: String
+    var phase: Phase
+    var startedAt: Date? = nil
+    var isMuted: Bool = false
+    var speakerOn: Bool = false
+    var isVideo: Bool = false
+    var pid: pid_t = 0
+}
+
+enum CallAction {
+    case accept
+    case hangup
+    case mute
+    case speaker
+}
+
+struct FocusState: Equatable {
+    var active: Bool = false
+    var name: String = "专注模式"
+    var symbol: String = "moon.fill"
+}
+
+struct PrivacyState: Equatable {
+    var camera: Bool = false
+    var microphone: Bool = false
+    var active: Bool { camera || microphone }
 }
 
 struct AirDropState: Equatable {
@@ -222,6 +296,7 @@ enum ControlID: String, Hashable {
     case dismissFinished
     case volumeMute
     case volumeSlider
+    case pauseRecording
     case stopRecording
     case airdropAccept
     case dismissNotification
@@ -229,6 +304,10 @@ enum ControlID: String, Hashable {
     case openBrightness
     case openVolume
     case openNotificationPrivacy
+    case callAccept
+    case callHangup
+    case callMute
+    case callSpeaker
 }
 
 // MARK: - 窗口外观描述

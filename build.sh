@@ -16,7 +16,7 @@ mkdir -p "$MACOS" "$RESOURCES"
 echo "[2/4] 编译 Swift 应用"
 xcrun swiftc -swift-version 5 -O \
   -target arm64-apple-macos14.0 \
-  -framework AppKit -framework SwiftUI -framework CoreAudio -framework IOKit -framework Foundation \
+  -framework AppKit -framework SwiftUI -framework CoreAudio -framework CoreMediaIO -framework SystemConfiguration -framework IOKit -framework Foundation \
   -lsqlite3 \
   "$ROOT"/sources/*.swift \
   -o "$MACOS/DynamicEnabler"

@@ -109,6 +109,12 @@ enum ScreenGeometry {
         case .recording: return 70
         case .airdrop: return 84
         case .notification: return 112
+        case .call: return 124
+        case .focus: return 88
+        case .privacy: return 92
+        case .airpods: return 100
+        case .lowBattery: return 94
+        case .hotspot: return 88
         }
     }
 
@@ -125,6 +131,12 @@ enum ScreenGeometry {
         case .airdrop: return 112
         case .notification: return 118
         case .brightness: return 98
+        case .call: return 116
+        case .focus: return 104
+        case .privacy: return 108
+        case .airpods: return 104
+        case .lowBattery: return 104
+        case .hotspot: return 104
         }
     }
 
@@ -140,6 +152,12 @@ enum ScreenGeometry {
         case .airdrop: return 380
         case .notification: return 400
         case .brightness: return 360
+        case .call: return 420
+        case .focus: return 360
+        case .privacy: return 360
+        case .airpods: return 380
+        case .lowBattery: return 380
+        case .hotspot: return 380
         }
     }
 

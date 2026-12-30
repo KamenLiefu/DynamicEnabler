@@ -20,6 +20,13 @@ final class IslandModel: ObservableObject {
     @Published var recording: RecordingState? = nil
     @Published var airDrop: AirDropState? = nil
     @Published var transient: TransientActivity? = nil
+    @Published var call: CallState? = nil
+    @Published var focus = FocusState()
+    @Published var privacy = PrivacyState()
+    @Published var hotspotActive: Bool = false
+    @Published var hotspotName: String = ""
+    @Published var callActionsVisible: Bool = false
+    @Published var timerActionsVisible: Bool = false
     @Published var notifications: [NotificationItem] = []
     @Published var notificationPermission: NotificationAccess = .unknown
     @Published var accessibilityAccess: NotificationAccess = .unknown
@@ -37,15 +44,19 @@ final class IslandModel: ObservableObject {
     var mediaSeekHandler: ((Double) -> Void)?
     var volumeApplyHandler: ((Double, Bool) -> Void)?
     var brightnessApplyHandler: ((Double) -> Void)?
+    var callActionHandler: ((CallAction) -> Void)?
     var onTransientEnded: ((ExpandedKind) -> Void)?
 
     private var demoMediaUntil: Date? = nil
     private var notificationAutoCollapseAt: Date? = nil
     private var lastNotifiedPresentation: IslandPresentation = .hidden
     private var lastProgressUpdate = Date()
+    private var lastAnimationTick = Date()
     private var lastIncomingElapsed: Double? = nil
     private var mediaSeekHoldUntil: Date? = nil
     private var mediaPlayHoldUntil: Date? = nil
+    private var callAutoCollapseAt: Date? = nil
+    private var lowBatteryAlerted = false
 
     // MARK: - 查询
 
@@ -54,12 +65,17 @@ final class IslandModel: ObservableObject {
         return t
     }
 
+    var privacyActive: Bool { privacy.active }
+
     func defaultExpandedKind(at now: Date = Date()) -> ExpandedKind {
         if let t = activeTransient(at: now) { return t.expandedKind }
+        if recording != nil { return .recording }
         if timer.finished { return .timerFinished }
         if timer.isActive { return .timer }
         if media.hasInfo && (media.isPlaying || isWithinPauseGrace(now)) { return .media }
-        if recording != nil { return .recording }
+        if privacyActive { return .privacy }
+        if hotspotActive { return .hotspot }
+        if focus.active { return .focus }
         return .overview
     }
 
@@ -71,9 +87,12 @@ final class IslandModel: ObservableObject {
     var compactKind: ExpandedKind? {
         let now = Date()
         if let t = activeTransient(at: now) { return t.expandedKind }
+        if recording != nil { return .recording }
         if timer.finished || timer.isActive { return timer.finished ? .timerFinished : .timer }
         if media.hasInfo { return .media }
-        if recording != nil { return .recording }
+        if privacyActive { return .privacy }
+        if hotspotActive { return .hotspot }
+        if focus.active { return .focus }
         return nil
     }
 
@@ -98,6 +117,8 @@ final class IslandModel: ObservableObject {
             newPresentation = .minimal
         } else if recording != nil {
             newPresentation = .compact
+        } else if privacyActive || hotspotActive || focus.active {
+            newPresentation = .compact
         } else {
             newPresentation = .hidden
         }
@@ -112,6 +133,18 @@ final class IslandModel: ObservableObject {
                 if recording == nil { expandedKind = .overview }
             case .notification:
                 if notifications.isEmpty { expandedKind = .overview }
+            case .call:
+                expandedKind = .overview
+            case .focus:
+                if !focus.active { expandedKind = .overview }
+            case .privacy:
+                if !privacyActive { expandedKind = .overview }
+            case .airpods:
+                if activeTransient?.expandedKind != .airpods { expandedKind = .overview }
+            case .lowBattery:
+                if activeTransient?.expandedKind != .lowBattery { expandedKind = .overview }
+            case .hotspot:
+                if !hotspotActive && activeTransient?.expandedKind != .hotspot { expandedKind = .overview }
             default:
                 break
             }
@@ -196,6 +229,12 @@ final class IslandModel: ObservableObject {
             dismissCurrentNotification(auto: true)
         }
 
+        if isExpanded, expandedKind == .call, !callActionsVisible, call?.phase == .active, let until = callAutoCollapseAt, now >= until {
+            callAutoCollapseAt = nil
+            isExpanded = false
+            expandedKind = .overview
+        }
+
         if let t = transient, t.expiresAt <= now {
             let endedKind = t.expandedKind
             transient = nil
@@ -215,7 +254,13 @@ final class IslandModel: ObservableObject {
             return
         }
         advanceMediaProgress(now: now)
-        animationPhase = (animationPhase + 0.05).truncatingRemainder(dividingBy: 1.0)
+        // 紧凑/精简形态降低动画刷新频率，展开面板保持 20Hz 流畅动效
+        let minInterval: TimeInterval = presentation == .expanded ? 0.05 : 0.12
+        let elapsed = now.timeIntervalSince(lastAnimationTick)
+        guard elapsed >= minInterval else { return }
+        lastAnimationTick = now
+        let dt = min(max(elapsed, 0), 0.16)
+        animationPhase = (animationPhase + dt * 1.0).truncatingRemainder(dividingBy: 1.0)
     }
 
     private func advanceMediaProgress(now: Date, maxStep: Double = 0.5) {
@@ -270,6 +315,9 @@ final class IslandModel: ObservableObject {
             airDrop = nil
             if transient?.expandedKind == .airdrop { transient = nil }
         }
+        callActionsVisible = false
+        timerActionsVisible = false
+        callAutoCollapseAt = nil
         isExpanded = false
         if expandedKind == .timerFinished { timer = TimerState() }
         recompute()
@@ -652,6 +700,7 @@ final class IslandModel: ObservableObject {
     func applyInitialBattery(_ state: BatteryState) {
         let normalized = normalizedBattery(state)
         battery = normalized
+        lowBatteryAlerted = normalized.available && !normalized.isPluggedIn && !normalized.isCharging && normalized.level <= 20
         syncChargingTransientBattery(normalized)
         recompute()
     }
@@ -689,18 +738,163 @@ final class IslandModel: ObservableObject {
         }
 
         if let eventText {
-            let expiry = now.addingTimeInterval(4.0)
+            // 刚插上/拔出充电线时短暂弹出电量百分比
+            let duration: TimeInterval = becameFull ? 3.0 : 2.4
+            let expiry = now.addingTimeInterval(duration)
             if isExpanded {
                 syncChargingTransientBattery(state, extendTo: expiry)
                 Log.write("电源事件: \(eventText)（保持当前展开面板）")
             } else {
                 transient = TransientActivity(expandedKind: .charging, expiresAt: expiry, battery: state)
-                Log.write("电源事件: \(eventText)，显示电池状态")
+                Log.write("电源事件: \(eventText)，短暂显示电量百分比")
             }
         } else {
             // 电量变化或状态刷新时，保持电池面板数据实时准确
             syncChargingTransientBattery(state)
         }
+
+        // 低电量提醒：未充电且电量首次降至 20% 及以下，或拔电时已处于低电量
+        if state.isPluggedIn || state.isCharging || state.level > 20 {
+            lowBatteryAlerted = false
+        } else if state.available && previous.available && !lowBatteryAlerted && state.level <= 20 {
+            let crossedDown = previous.level > 20 && !previous.isPluggedIn
+            let unpluggedLow = previous.isPluggedIn && !monitorBatteryIsDemo()
+            if crossedDown || unpluggedLow {
+                lowBatteryAlerted = true
+                if !isExpanded {
+                    transient = TransientActivity(expandedKind: .lowBattery, expiresAt: now.addingTimeInterval(4.0), battery: state)
+                }
+                Log.write("低电量提醒: 当前电量 \(state.level)%，请连接充电器")
+            }
+        }
+        recompute()
+    }
+
+    private func monitorBatteryIsDemo() -> Bool {
+        if let t = transient, t.isDemo { return true }
+        return false
+    }
+
+    // MARK: - 通话
+
+    func applyCall(_ incoming: CallState?) {
+        // 通话功能已移除：不再接收或展示视频/语音通话状态
+        if call != nil || expandedKind == .call {
+            call = nil
+            callActionsVisible = false
+            callAutoCollapseAt = nil
+            if expandedKind == .call {
+                expandedKind = .overview
+                isExpanded = false
+            }
+            recompute()
+        }
+    }
+
+    func showCallActions() {
+        guard call != nil else { return }
+        clearNotificationQueue()
+        callActionsVisible = true
+        callAutoCollapseAt = nil
+        expandedKind = .call
+        isExpanded = true
+        recompute()
+    }
+
+    func acceptCallFromUI() {
+        guard call != nil else { return }
+        callActionHandler?(.accept)
+        Log.write("通话命令: 接听")
+    }
+
+    func hangupCallFromUI() {
+        guard call != nil else { return }
+        callActionHandler?(.hangup)
+        Log.write("通话命令: 挂断")
+    }
+
+    func toggleCallMuteFromUI() {
+        guard call != nil else { return }
+        callActionHandler?(.mute)
+    }
+
+    func toggleCallSpeakerFromUI() {
+        guard call != nil else { return }
+        callActionHandler?(.speaker)
+    }
+
+    // MARK: - 专注 / 隐私 / 热点 / AirPods / 录屏
+
+    func applyFocus(_ state: FocusState) {
+        guard focus != state else { return }
+        focus = state
+        if !state.active, expandedKind == .focus {
+            expandedKind = .overview
+            isExpanded = false
+        }
+        recompute()
+    }
+
+    func applyCameraInUse(_ active: Bool) {
+        guard privacy.camera != active else { return }
+        privacy.camera = active
+        if !privacyActive, expandedKind == .privacy {
+            expandedKind = .overview
+            isExpanded = false
+        }
+        recompute()
+    }
+
+    func applyMicrophoneInUse(_ active: Bool) {
+        guard privacy.microphone != active else { return }
+        privacy.microphone = active
+        if !privacyActive, expandedKind == .privacy {
+            expandedKind = .overview
+            isExpanded = false
+        }
+        recompute()
+    }
+
+    func applyHotspot(active: Bool, name: String) {
+        let wasActive = hotspotActive
+        hotspotName = name
+        if hotspotActive != active { hotspotActive = active }
+        if active && !wasActive {
+            if !isExpanded {
+                transient = TransientActivity(expandedKind: .hotspot, expiresAt: Date().addingTimeInterval(4.0), message: "个人热点已连接")
+            }
+        } else if !active && wasActive {
+            if transient?.expandedKind == .hotspot { transient = nil }
+            if expandedKind == .hotspot {
+                expandedKind = .overview
+                isExpanded = false
+            }
+        }
+        recompute()
+    }
+
+    func applyExternalRecording(active: Bool) {
+        if active {
+            if recording == nil {
+                recording = RecordingState(startedAt: Date(), isDemo: false)
+                Log.write("录屏状态: 正在录屏")
+            }
+        } else if let existing = recording, !existing.isDemo {
+            recording = nil
+            if expandedKind == .recording {
+                expandedKind = .overview
+                isExpanded = false
+            }
+            Log.write("录屏状态: 已结束")
+        }
+        recompute()
+    }
+
+    func showAirPodsConnected(name: String) {
+        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let display = cleanName.isEmpty ? "AirPods" : cleanName
+        transient = TransientActivity(expandedKind: .airpods, expiresAt: Date().addingTimeInterval(3.5), message: display)
+        Log.write("AirPods 已连接: \(display)，显示连接动画")
         recompute()
     }
 
@@ -741,8 +935,19 @@ final class IslandModel: ObservableObject {
         recompute()
     }
 
+    func showTimerQuickActions() {
+        guard timer.isActive else { return }
+        clearNotificationQueue()
+        timerActionsVisible = true
+        expandedKind = timer.finished ? .timerFinished : .timer
+        isExpanded = true
+        Log.write("长按计时器: 显示暂停/取消快捷操作")
+        recompute()
+    }
+
     func cancelTimer() {
         timer = TimerState()
+        timerActionsVisible = false
         if expandedKind == .timer || expandedKind == .timerFinished {
             expandedKind = .overview
             isExpanded = false
@@ -821,7 +1026,7 @@ final class IslandModel: ObservableObject {
 
     func startDemoRecording(expanded: Bool = true) {
         clearNotificationQueue()
-        recording = RecordingState(startedAt: Date())
+        recording = RecordingState(startedAt: Date(), isDemo: true)
         transient = nil
         expandedKind = .recording
         isExpanded = expanded
@@ -829,7 +1034,20 @@ final class IslandModel: ObservableObject {
         recompute()
     }
 
+    func setRecordingPaused(_ paused: Bool) {
+        guard var rec = recording else { return }
+        guard rec.isPaused != paused else { return }
+        rec.setPaused(paused)
+        recording = rec
+        Log.write(paused ? "录屏状态: 已暂停" : "录屏状态: 已继续录制")
+        recompute()
+    }
+
     func stopRecordingDemo() {
+        if let existing = recording, !existing.isDemo {
+            Log.write("录屏由系统或其他应用控制，无法在灵动岛停止")
+            return
+        }
         recording = nil
         if expandedKind == .recording {
             expandedKind = .overview
@@ -870,9 +1088,14 @@ final class IslandModel: ObservableObject {
     func stopAllDemos() {
         clearNotificationQueue()
         demoMediaUntil = nil
-        recording = nil
+        if recording?.isDemo == true { recording = nil }
         airDrop = nil
         transient = nil
+        call = nil
+        callActionsVisible = false
+        focus = FocusState()
+        privacy = PrivacyState()
+        hotspotActive = false
         if media.isDemo { media = MediaState() }
         if expandedKind != .overview { expandedKind = .overview }
         isExpanded = false

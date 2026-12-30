@@ -42,6 +42,7 @@ final class AppController: NSObject {
     private let brightnessMonitor = BrightnessMonitor()
     private let notificationMonitor = NotificationMonitor()
     private var bannerMonitor: NotificationBannerMonitor!
+    private let systemMonitor = SystemStatusMonitor()
     private var recentInstantNotifications: [(full: String, content: String, at: Date)] = []
     private var specsCancellable: AnyCancellable?
     private var activityToken: NSObjectProtocol?
@@ -60,6 +61,9 @@ final class AppController: NSObject {
     private var menuGeometryItem: NSMenuItem?
 
     private var mouseWasDown = false
+    private var pressStartedAt: Date? = nil
+    private var pressPoint: CGPoint = .zero
+    private var longPressFired = false
     private var activePress: ControlID? = nil
     private var dragControl: ControlID? = nil
     private var dragStore: WindowSpecStore? = nil
@@ -212,6 +216,25 @@ final class AppController: NSObject {
             "com.tencent.WeWorkMac",
             "com.apple.MobileSMS"
         ])
+        systemMonitor.onAirPodsConnected = { [weak self] name in
+            self?.model.showAirPodsConnected(name: name)
+        }
+        systemMonitor.onMicChange = { [weak self] active in
+            self?.model.applyMicrophoneInUse(active)
+        }
+        systemMonitor.onCameraChange = { [weak self] active in
+            self?.model.applyCameraInUse(active)
+        }
+        systemMonitor.onFocusChange = { [weak self] state in
+            self?.model.applyFocus(state)
+        }
+        systemMonitor.onHotspotChange = { [weak self] name in
+            self?.model.applyHotspot(active: name != nil, name: name ?? "")
+        }
+        systemMonitor.onRecordingChange = { [weak self] active in
+            self?.model.applyExternalRecording(active: active)
+        }
+        systemMonitor.start()
         setupStatusItem()
         notificationMonitor.start()
         bannerMonitor.start()
@@ -308,6 +331,7 @@ final class AppController: NSObject {
         lyricsService?.stop()
         notificationMonitor.stop()
         bannerMonitor?.stop()
+        systemMonitor.stop()
         brightnessMonitor.stop()
         volumeMonitor.stop()
         powerMonitor.stop()
@@ -679,6 +703,18 @@ final class AppController: NSObject {
             model.startDemoAirDrop(expanded: false)
         case "notification", "notify":
             model.startDemoNotification()
+        case "focus":
+            model.applyFocus(FocusState(active: true, name: "工作"))
+        case "privacy":
+            model.applyCameraInUse(true)
+            model.applyMicrophoneInUse(true)
+        case "airpods":
+            model.showAirPodsConnected(name: "AirPods Pro")
+        case "lowbattery", "low-battery":
+            model.applyInitialBattery(BatteryState(available: true, level: 80, isCharging: false, isPluggedIn: false, isCharged: false, timeToFull: nil))
+            model.applyExternalBattery(BatteryState(available: true, level: 18, isCharging: false, isPluggedIn: false, isCharged: false, timeToFull: nil))
+        case "hotspot":
+            model.applyHotspot(active: true, name: "iPhone 个人热点")
         case "stop":
             model.stopAllDemos()
         default:
@@ -821,6 +857,7 @@ final class AppController: NSObject {
             handleMouseDown(point: point, hit: hit)
         } else if buttonsDown && mouseWasDown {
             handleMouseDragged(point: point)
+            checkLongPress(at: point, now: now)
         } else if !buttonsDown && mouseWasDown {
             handleMouseUp(point: point, hit: hit)
         }
@@ -852,6 +889,9 @@ final class AppController: NSObject {
         dragControl = nil
         dragStore = nil
         model.pressedControl = nil
+        pressStartedAt = Date()
+        pressPoint = point
+        longPressFired = false
 
         if let hit {
             let store = hit.store
@@ -918,10 +958,14 @@ final class AppController: NSObject {
     private func handleMouseUp(point: CGPoint, hit: (panel: IslandPanel, store: WindowSpecStore, localTopLeft: CGPoint)?) {
         let pressed = activePress
         let drag = dragControl
+        let wasLongPress = longPressFired
         activePress = nil
         dragControl = nil
         dragStore = nil
+        pressStartedAt = nil
+        longPressFired = false
         model.pressedControl = nil
+        if wasLongPress { return }
 
         if let drag {
             if drag == .progress {
@@ -949,10 +993,47 @@ final class AppController: NSObject {
         model.setBrightnessFromUI(fraction)
     }
 
+    private func checkLongPress(at point: CGPoint, now: Date) {
+        guard !longPressFired, let started = pressStartedAt else { return }
+        guard dragControl != .progress, dragControl != .volumeSlider, dragControl != .brightnessSlider else { return }
+        guard hypot(point.x - pressPoint.x, point.y - pressPoint.y) <= 8 else { return }
+        guard now.timeIntervalSince(started) >= 0.55 else { return }
+        longPressFired = true
+        triggerLongPress()
+    }
+
+    private func triggerLongPress() {
+        if model.timer.isActive && !model.timer.finished {
+            model.showTimerQuickActions()
+            Log.write("长按: 显示计时器快捷操作（暂停 / 取消）")
+        }
+    }
+
     private func applyProgressDrag(localX: CGFloat, store: WindowSpecStore) {
         guard let rect = store.controlFrames[.progress], rect.width > 1, model.media.duration > 0 else { return }
         let fraction = max(0, min(1, Double((localX - rect.minX) / rect.width)))
         model.previewSeek(to: fraction * model.media.duration)
+    }
+
+    private func handleRecordingPauseAction() {
+        if model.recording?.isDemo == true {
+            model.setRecordingPaused(!(model.recording?.isPaused ?? false))
+        } else if let rec = model.recording {
+            let targetPaused = !rec.isPaused
+            if systemMonitor.setRecordingPaused(targetPaused) {
+                model.setRecordingPaused(targetPaused)
+            }
+        }
+    }
+
+    private func handleRecordingStopAction() {
+        if model.recording?.isDemo == true {
+            model.stopRecordingDemo()
+        } else if model.recording != nil {
+            if systemMonitor.stopRecording() {
+                model.applyExternalRecording(active: false)
+            }
+        }
     }
 
     private func execute(control: ControlID) {
@@ -973,8 +1054,10 @@ final class AppController: NSObject {
             model.dismissTimerFinished()
         case .volumeMute:
             model.toggleMuteFromUI()
+        case .pauseRecording:
+            handleRecordingPauseAction()
         case .stopRecording:
-            model.stopRecordingDemo()
+            handleRecordingStopAction()
         case .airdropAccept:
             model.acceptAirDrop()
         case .dismissNotification:
@@ -985,7 +1068,7 @@ final class AppController: NSObject {
             model.showVolumePanel()
         case .openNotificationPrivacy:
             menuNotificationPrivacy()
-        case .progress, .volumeSlider, .brightnessSlider:
+        case .callAccept, .callHangup, .callMute, .callSpeaker, .progress, .volumeSlider, .brightnessSlider:
             break
         }
         StateFile.write(model: model)

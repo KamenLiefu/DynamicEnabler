@@ -89,6 +89,18 @@ func islandPalette(model: IslandModel, spec: WindowSpec) -> (Color, Color) {
         return (accentYellow, accentOrange)
     case .recording:
         return (accentRed, Color(red: 1.0, green: 0.46, blue: 0.30))
+    case .call:
+        return (accentGreen, Color(red: 0.14, green: 0.70, blue: 0.58))
+    case .focus:
+        return (Color(red: 0.55, green: 0.42, blue: 1.0), Color(red: 0.30, green: 0.32, blue: 0.88))
+    case .privacy:
+        return (accentGreen, accentOrange)
+    case .airpods:
+        return (Color(red: 0.34, green: 0.76, blue: 1.0), Color(red: 0.32, green: 0.92, blue: 0.80))
+    case .lowBattery:
+        return (accentRed, accentOrange)
+    case .hotspot:
+        return (Color(red: 0.24, green: 0.82, blue: 0.66), accentBlue)
     case .volume, .notification, .airdrop:
         return (accentBlue, Color(red: 0.45, green: 0.36, blue: 1.0))
     default:
@@ -108,7 +120,7 @@ struct IslandDynamicBackdrop: View {
             LinearGradient(colors: [Color.white.opacity(0.08), Color.clear],
                            startPoint: .top,
                            endPoint: .center)
-            if spec.size.width >= 100 {
+            if spec.presentation == .expanded && spec.size.width >= 100 {
                 GeometryReader { geo in
                     let w = geo.size.width
                     let h = geo.size.height
@@ -261,18 +273,19 @@ struct IslandView: View {
                         palette.0.opacity(0.04)
                     ]),
                     center: .center,
-                    angle: .degrees(phase * 360 * 0.35)
+                    angle: .degrees(spec.presentation == .expanded ? phase * 360 * 0.35 : 0)
                 ),
                 lineWidth: 1.25
             )
-            .opacity(0.55 + 0.25 * sin(phase * 2 * .pi))
+            .opacity(spec.presentation == .expanded ? (0.55 + 0.25 * sin(phase * 2 * .pi)) : 0.62)
         )
-        .overlay(
-            shape.stroke(palette.0.opacity(flash ? 0.0 : 0.95), lineWidth: flash ? 1.0 : 4.0)
-                .blur(radius: flash ? 2.0 : 6.0)
-                .opacity(isNotification ? 1 : 0)
-                .allowsHitTesting(false)
-        )
+        .overlay {
+            if isNotification {
+                shape.stroke(palette.0.opacity(flash ? 0.0 : 0.95), lineWidth: flash ? 1.0 : 4.0)
+                    .blur(radius: flash ? 2.0 : 6.0)
+                    .allowsHitTesting(false)
+            }
+        }
         .overlay(shape.stroke(Color.white.opacity(0.07), lineWidth: 0.6))
         .scaleEffect(x: entered ? 1 : (isNotification ? 0.82 : 0.88),
                      y: entered ? 1 : (isNotification ? 0.64 : 0.88),
@@ -347,11 +360,17 @@ struct MinimalView: View {
     private var indicator: some View {
         if let t = model.activeTransient(), t.minimal {
             WaveformView(phase: model.animationPhase, color: accentBlue, barCount: 4, minHeight: 4, maxHeight: 12, barWidth: 2.0, spacing: 1.8)
-        } else if model.recording != nil {
-            Circle()
-                .fill(accentRed)
-                .frame(width: 8, height: 8)
-                .opacity(0.55 + 0.45 * sin(model.animationPhase * 2 * .pi))
+        } else if let rec = model.recording {
+            if rec.isPaused {
+                Image(systemName: "pause.fill")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(accentOrange)
+            } else {
+                Circle()
+                    .fill(accentRed)
+                    .frame(width: 8, height: 8)
+                    .opacity(0.55 + 0.45 * sin(model.animationPhase * 2 * .pi))
+            }
         } else if model.media.hasInfo && !model.media.isPlaying {
             Image(systemName: "music.note")
                 .font(.system(size: 12, weight: .semibold))
@@ -370,7 +389,7 @@ struct MinimalView: View {
             return t.message ?? "已连接"
         }
         if let rec = model.recording {
-            return formatClock(Date().timeIntervalSince(rec.startedAt))
+            return rec.isPaused ? "已暂停" : formatClock(rec.elapsed())
         }
         if model.media.hasInfo && !model.media.isPlaying {
             return model.media.title.isEmpty ? "已暂停" : model.media.title
@@ -393,6 +412,24 @@ struct CompactView: View {
         let notched = spec.shape.isNotchFlush
         HStack(spacing: 0) {
             leftView(kind: kind)
+            if model.focus.active && kind != .focus && kind != .call {
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundColor(Color(red: 0.72, green: 0.64, blue: 1.0).opacity(0.9))
+                    .padding(.leading, 4)
+            }
+            if model.privacyActive && kind != .privacy {
+                HStack(spacing: 3) {
+                    if model.privacy.camera {
+                        Circle().fill(accentGreen).frame(width: 6, height: 6)
+                    }
+                    if model.privacy.microphone {
+                        Circle().fill(accentOrange).frame(width: 6, height: 6)
+                            .opacity(0.6 + 0.4 * abs(sin(model.animationPhase * 2 * .pi)))
+                    }
+                }
+                .padding(.leading, 4)
+            }
             if !notched {
                 Text(compactTitle(kind: kind))
                     .font(.system(size: 13, weight: .semibold))
@@ -427,6 +464,18 @@ struct CompactView: View {
             return model.notifications.first?.title ?? "通知"
         case .brightness:
             return "亮度"
+        case .call:
+            return model.call?.caller ?? "通话"
+        case .focus:
+            return model.focus.name
+        case .privacy:
+            return model.privacy.microphone ? "麦克风使用中" : "摄像头使用中"
+        case .airpods:
+            return model.activeTransient()?.message ?? "AirPods"
+        case .lowBattery:
+            return "电量低"
+        case .hotspot:
+            return "个人热点"
         default:
             return "灵动岛"
         }
@@ -465,9 +514,15 @@ struct CompactView: View {
             }.frame(width: 26, height: 26)
         case .recording:
             ZStack {
-                Circle().fill(accentRed.opacity(0.18))
-                Circle().fill(accentRed).frame(width: 9, height: 9)
-                    .opacity(0.55 + 0.45 * sin(model.animationPhase * 2 * .pi))
+                Circle().fill((model.recording?.isPaused == true ? accentOrange : accentRed).opacity(0.18))
+                if model.recording?.isPaused == true {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(accentOrange)
+                } else {
+                    Circle().fill(accentRed).frame(width: 9, height: 9)
+                        .opacity(0.55 + 0.45 * sin(model.animationPhase * 2 * .pi))
+                }
             }.frame(width: 26, height: 26)
         case .airdrop:
             ZStack {
@@ -489,6 +544,71 @@ struct CompactView: View {
                 Image(systemName: model.brightness < 0.34 ? "sun.min.fill" : "sun.max.fill")
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(accentYellow)
+            }.frame(width: 26, height: 26)
+        case .call:
+            let incoming = model.call?.phase == .incoming
+            let color = incoming ? accentOrange : accentGreen
+            ZStack {
+                Circle().fill(color.opacity(0.20))
+                if incoming {
+                    Circle().stroke(color.opacity(0.65), lineWidth: 1.5)
+                        .scaleEffect(1 + 0.18 * abs(sin(model.animationPhase * 2 * .pi)))
+                        .opacity(0.25 + 0.55 * abs(cos(model.animationPhase * 2 * .pi)))
+                }
+                Image(systemName: incoming ? "phone.arrow.down.left.fill" : (model.call?.isVideo == true ? "video.fill" : "phone.fill"))
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundColor(color)
+            }.frame(width: 26, height: 26)
+        case .focus:
+            ZStack {
+                Circle().fill(Color(red: 0.55, green: 0.42, blue: 1.0).opacity(0.22))
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(red: 0.70, green: 0.63, blue: 1.0))
+            }.frame(width: 26, height: 26)
+        case .privacy:
+            HStack(spacing: 4) {
+                if model.privacy.camera {
+                    Circle().fill(accentGreen).frame(width: 8, height: 8)
+                }
+                if model.privacy.microphone {
+                    Circle().fill(accentOrange).frame(width: 8, height: 8)
+                        .opacity(0.65 + 0.35 * sin(model.animationPhase * 2 * .pi))
+                }
+                if !model.privacy.camera && !model.privacy.microphone {
+                    Image(systemName: "lock.shield.fill").font(.system(size: 11, weight: .semibold)).foregroundColor(.white.opacity(0.8))
+                }
+            }.frame(width: 26, height: 26)
+        case .airpods:
+            let name = (model.activeTransient()?.message ?? "").lowercased()
+            let symbol = name.contains("pro") ? "airpodspro" : (name.contains("max") ? "airpodsmax" : "airpods")
+            ZStack {
+                ForEach(0..<2, id: \.self) { index in
+                    let p = (model.animationPhase + Double(index) * 0.5).truncatingRemainder(dividingBy: 1.0)
+                    Circle()
+                        .stroke(Color(red: 0.42, green: 0.82, blue: 1.0).opacity(0.55 * (1 - p)), lineWidth: 1.4)
+                        .frame(width: 26, height: 26)
+                        .scaleEffect(1 + CGFloat(p) * 0.75)
+                        .opacity(model.activeTransient()?.expandedKind == .airpods ? 1 : 0.25)
+                }
+                Circle().fill(Color(red: 0.30, green: 0.64, blue: 1.0).opacity(0.24))
+                Image(systemName: symbol)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.94))
+            }.frame(width: 26, height: 26)
+        case .lowBattery:
+            ZStack {
+                Circle().fill(accentRed.opacity(0.20))
+                Image(systemName: "battery.25")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(accentRed)
+            }.frame(width: 26, height: 26)
+        case .hotspot:
+            ZStack {
+                Circle().fill(Color(red: 0.24, green: 0.82, blue: 0.66).opacity(0.20))
+                Image(systemName: "personalhotspot")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundColor(Color(red: 0.32, green: 0.92, blue: 0.76))
             }.frame(width: 26, height: 26)
         default:
             ZStack {
@@ -528,7 +648,7 @@ struct CompactView: View {
                 .monospacedDigit()
                 .foregroundColor(.white.opacity(0.92))
         case .recording:
-            Text(formatClock(Date().timeIntervalSince(model.recording?.startedAt ?? Date())))
+            Text(model.recording?.isPaused == true ? "已暂停" : formatClock(model.recording?.elapsed() ?? 0))
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundColor(.white.opacity(0.92))
@@ -545,6 +665,49 @@ struct CompactView: View {
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
                 .foregroundColor(.white.opacity(0.92))
+        case .call:
+            let incoming = model.call?.phase == .incoming
+            if incoming {
+                Text("来电")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundColor(accentOrange)
+                    .opacity(0.65 + 0.35 * sin(model.animationPhase * 2 * .pi))
+            } else {
+                let elapsed = max(0, Date().timeIntervalSince(model.call?.startedAt ?? Date()))
+                HStack(spacing: 6) {
+                    WaveformView(phase: model.animationPhase, color: accentGreen, barCount: 4, minHeight: 4, maxHeight: 13, barWidth: 2.0, spacing: 1.7)
+                    Text(formatClock(elapsed))
+                        .font(.system(size: 14.5, weight: .semibold, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundColor(accentGreen)
+                }
+            }
+        case .focus:
+            Text(model.focus.name)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.74, green: 0.68, blue: 1.0))
+                .lineLimit(1)
+        case .privacy:
+            if model.privacy.microphone {
+                WaveformView(phase: model.animationPhase, color: accentOrange, barCount: 4, minHeight: 4, maxHeight: 13, barWidth: 2.0, spacing: 1.7)
+            } else {
+                Text("摄像头")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(accentGreen)
+            }
+        case .airpods:
+            Text("已连接")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.54, green: 0.88, blue: 1.0))
+        case .lowBattery:
+            Text("\(model.displayedBattery.level)%")
+                .font(.system(size: 15, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .foregroundColor(accentRed)
+        case .hotspot:
+            Text("已连接")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(Color(red: 0.40, green: 0.94, blue: 0.78))
         default:
             EmptyView()
         }
@@ -597,6 +760,12 @@ struct ExpandedView: View {
         case .recording: return "record.circle"
         case .airdrop: return "dot.radiowaves.left.and.right"
         case .notification: return "bell.fill"
+        case .call: return "phone.fill"
+        case .focus: return "moon.fill"
+        case .privacy: return "lock.shield.fill"
+        case .airpods: return "airpods"
+        case .lowBattery: return "battery.25"
+        case .hotspot: return "personalhotspot"
         }
     }
 }
@@ -628,6 +797,18 @@ struct ExpandedContentView: View {
             NotificationExpandedView(model: model, store: store, spec: spec)
         case .brightness:
             BrightnessExpandedView(model: model, store: store, spec: spec)
+        case .call:
+            CallExpandedView(model: model, store: store, spec: spec)
+        case .focus:
+            FocusExpandedView(model: model, spec: spec)
+        case .privacy:
+            PrivacyExpandedView(model: model, spec: spec)
+        case .airpods:
+            AirPodsExpandedView(model: model, spec: spec)
+        case .lowBattery:
+            LowBatteryExpandedView(model: model, spec: spec)
+        case .hotspot:
+            HotspotExpandedView(model: model, spec: spec)
         }
     }
 }
@@ -1051,26 +1232,39 @@ struct RecordingExpandedView: View {
     let spec: WindowSpec
 
     var body: some View {
-        let elapsed = max(0, Date().timeIntervalSince(model.recording?.startedAt ?? Date()))
+        let rec = model.recording
+        let paused = rec?.isPaused == true
+        let elapsed = rec?.elapsed() ?? 0
         let pulse = 0.55 + 0.45 * sin(model.animationPhase * 2 * .pi)
-        HStack(spacing: 14) {
+        let stateColor = paused ? accentOrange : accentRed
+        HStack(spacing: 12) {
             ZStack {
-                Circle().fill(accentRed.opacity(0.18)).frame(width: 34, height: 34)
-                Circle().fill(accentRed).frame(width: 11, height: 11).opacity(pulse)
+                Circle().fill(stateColor.opacity(0.18)).frame(width: 34, height: 34)
+                if paused {
+                    Image(systemName: "pause.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundColor(accentOrange)
+                } else {
+                    Circle().fill(accentRed).frame(width: 11, height: 11).opacity(pulse)
+                }
             }
             VStack(alignment: .leading, spacing: 2) {
                 Text(formatClock(elapsed))
                     .font(.system(size: 26, weight: .bold, design: .rounded))
                     .monospacedDigit()
-                    .foregroundColor(.white.opacity(0.97))
-                Text("录制指示（演示，不截取屏幕）")
+                    .foregroundColor(.white.opacity(paused ? 0.72 : 0.97))
+                Text(rec?.isDemo == true ? (paused ? "录制指示已暂停（演示）" : "录制指示（演示，不截取屏幕）") : (paused ? "录屏已暂停" : "正在录屏"))
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(.white.opacity(0.5))
+                    .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
             }
-            Spacer(minLength: 8)
-            CapsuleButton(model: model, store: store, id: .stopRecording, title: "停止", tint: accentRed.opacity(0.85))
+            Spacer(minLength: 6)
+            HStack(spacing: 8) {
+                CapsuleButton(model: model, store: store, id: .pauseRecording, title: paused ? "继续" : "暂停", systemName: paused ? "play.fill" : "pause.fill", tint: accentBlue.opacity(0.72))
+                CapsuleButton(model: model, store: store, id: .stopRecording, title: "停止", systemName: "stop.fill", tint: accentRed.opacity(0.85))
+            }
         }
-        .padding(.horizontal, 20)
+        .padding(.horizontal, 16)
         .frame(width: spec.size.width, height: spec.contentHeight)
     }
 }
@@ -1225,6 +1419,268 @@ func formatNotificationTime(_ date: Date) -> String {
     formatter.locale = Locale(identifier: "zh_CN")
     formatter.dateFormat = "HH:mm"
     return formatter.string(from: date)
+}
+
+// MARK: - 通话面板
+
+struct CallExpandedView: View {
+    @ObservedObject var model: IslandModel
+    @ObservedObject var store: WindowSpecStore
+    let spec: WindowSpec
+
+    var body: some View {
+        let c = model.call
+        let incoming = c?.phase == .incoming
+        let accent = incoming ? accentOrange : accentGreen
+        let elapsed = max(0, Date().timeIntervalSince(c?.startedAt ?? Date()))
+        let pulse = 0.5 + 0.5 * abs(sin(model.animationPhase * 2 * .pi))
+        HStack(spacing: 12) {
+            ZStack {
+                if incoming {
+                    Circle()
+                        .stroke(accent.opacity(0.55), lineWidth: 1.6)
+                        .frame(width: 44, height: 44)
+                        .scaleEffect(1 + 0.22 * pulse)
+                        .opacity(0.65 * (1 - pulse * 0.85))
+                }
+                Circle().fill(accent.opacity(0.20)).frame(width: 44, height: 44)
+                Image(systemName: incoming ? "phone.arrow.down.left.fill" : (c?.isVideo == true ? "video.fill" : "phone.fill"))
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundColor(accent)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text((c?.caller.isEmpty == false) ? c!.caller : (incoming ? "未知来电" : "通话中"))
+                    .font(.system(size: 16, weight: .bold))
+                    .foregroundColor(.white.opacity(0.97))
+                    .lineLimit(1)
+                HStack(spacing: 5) {
+                    if model.privacy.camera {
+                        Circle().fill(accentGreen).frame(width: 6, height: 6)
+                    }
+                    if model.privacy.microphone {
+                        Circle().fill(accentOrange).frame(width: 6, height: 6)
+                    }
+                    Text("\(c?.appName ?? "通话") · \(c?.callType ?? "语音通话")\(incoming ? " 来电" : "")")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(.white.opacity(0.60))
+                        .lineLimit(1)
+                    if !incoming {
+                        Text("·").foregroundColor(.white.opacity(0.35))
+                        Text(formatClock(elapsed))
+                            .font(.system(size: 12.5, weight: .semibold, design: .rounded))
+                            .monospacedDigit()
+                            .foregroundColor(accentGreen)
+                        WaveformView(phase: model.animationPhase, color: accentGreen, barCount: 5, minHeight: 4, maxHeight: 14, barWidth: 2.0, spacing: 1.8)
+                    }
+                }
+            }
+            Spacer(minLength: 4)
+            if incoming {
+                HStack(spacing: 7) {
+                    CapsuleButton(model: model, store: store, id: .callHangup, title: "挂断", systemName: "phone.down.fill", tint: accentRed.opacity(0.85))
+                    CapsuleButton(model: model, store: store, id: .callAccept, title: "接听", systemName: "phone.fill", tint: accentGreen.opacity(0.88))
+                }
+            } else {
+                HStack(spacing: 7) {
+                    IconCircleButton(model: model, store: store, id: .callMute,
+                                     systemName: (c?.isMuted == true) ? "mic.slash.fill" : "mic.fill", diameter: 32)
+                    IconCircleButton(model: model, store: store, id: .callSpeaker,
+                                     systemName: (c?.speakerOn == true) ? "speaker.wave.2.fill" : "speaker.wave.1.fill", diameter: 32)
+                    CapsuleButton(model: model, store: store, id: .callHangup, title: "挂断", systemName: "phone.down.fill", tint: accentRed.opacity(0.85))
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+// MARK: - 专注模式面板
+
+struct FocusExpandedView: View {
+    @ObservedObject var model: IslandModel
+    let spec: WindowSpec
+
+    var body: some View {
+        HStack(spacing: 13) {
+            ZStack {
+                Circle().fill(Color(red: 0.55, green: 0.42, blue: 1.0).opacity(0.20)).frame(width: 42, height: 42)
+                Image(systemName: "moon.fill")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(Color(red: 0.74, green: 0.68, blue: 1.0))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text(model.focus.name)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.96))
+                    .lineLimit(1)
+                Text("专注模式已开启 · 通知已静音")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.55))
+            }
+            Spacer(minLength: 4)
+            InfoPill(text: "专注中")
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+// MARK: - 隐私指示面板
+
+struct PrivacyExpandedView: View {
+    @ObservedObject var model: IslandModel
+    let spec: WindowSpec
+
+    var body: some View {
+        let camera = model.privacy.camera
+        let mic = model.privacy.microphone
+        HStack(spacing: 13) {
+            HStack(spacing: 8) {
+                ZStack {
+                    Circle().fill(accentGreen.opacity(camera ? 0.22 : 0.08)).frame(width: 30, height: 30)
+                    Circle().fill(camera ? accentGreen : Color.white.opacity(0.22)).frame(width: 11, height: 11)
+                }
+                ZStack {
+                    Circle().fill(accentOrange.opacity(mic ? 0.22 : 0.08)).frame(width: 30, height: 30)
+                    Circle().fill(mic ? accentOrange : Color.white.opacity(0.22)).frame(width: 11, height: 11)
+                        .scaleEffect(mic ? 1.0 + 0.10 * sin(model.animationPhase * 2 * .pi) : 1.0)
+                }
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text((camera && mic) ? "摄像头与麦克风使用中" : (camera ? "摄像头使用中" : "麦克风使用中"))
+                    .font(.system(size: 14.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.96))
+                    .lineLimit(1)
+                Text("隐私指示器 · 由系统调用状态实时检测")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.55))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if mic {
+                WaveformView(phase: model.animationPhase, color: accentOrange, barCount: 6, minHeight: 5, maxHeight: 20, barWidth: 2.4, spacing: 2.4)
+            }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+// MARK: - AirPods 连接面板
+
+struct AirPodsExpandedView: View {
+    @ObservedObject var model: IslandModel
+    let spec: WindowSpec
+
+    var body: some View {
+        let name = model.activeTransient()?.message ?? "AirPods"
+        let lower = name.lowercased()
+        let symbol = lower.contains("pro") ? "airpodspro" : (lower.contains("max") ? "airpodsmax" : "airpods")
+        HStack(spacing: 14) {
+            ZStack {
+                ForEach(0..<3, id: \.self) { index in
+                    let p = (model.animationPhase + Double(index) / 3.0).truncatingRemainder(dividingBy: 1.0)
+                    Circle()
+                        .stroke(Color(red: 0.42, green: 0.82, blue: 1.0).opacity(0.65 * (1 - p)), lineWidth: 1.6)
+                        .frame(width: 44, height: 44)
+                        .scaleEffect(1 + CGFloat(p) * 0.85)
+                }
+                Circle().fill(LinearGradient(colors: [Color(red: 0.22, green: 0.58, blue: 1.0), Color(red: 0.24, green: 0.84, blue: 0.78)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing))
+                    .frame(width: 44, height: 44)
+                Image(systemName: symbol)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(.white)
+                    .scaleEffect(1 + 0.08 * sin(model.animationPhase * 2 * .pi))
+            }
+            .frame(width: 56, height: 56)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name)
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.96))
+                    .lineLimit(1)
+                Text("AirPods 已连接 · 音频输出已切换")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.56))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            WaveformView(phase: model.animationPhase, color: Color(red: 0.54, green: 0.88, blue: 1.0), barCount: 5, minHeight: 5, maxHeight: 18)
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+// MARK: - 低电量面板
+
+struct LowBatteryExpandedView: View {
+    @ObservedObject var model: IslandModel
+    let spec: WindowSpec
+
+    var body: some View {
+        let b = model.displayedBattery
+        HStack(spacing: 14) {
+            ZStack {
+                Circle().fill(accentRed.opacity(0.18)).frame(width: 42, height: 42)
+                Image(systemName: "battery.25")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundColor(accentRed)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(b.level)%")
+                    .font(.system(size: 25, weight: .bold, design: .rounded))
+                    .monospacedDigit()
+                    .foregroundColor(accentRed)
+                Text("电量低 · 请连接充电器")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.58))
+            }
+            Spacer(minLength: 4)
+            InfoPill(text: "低电量提醒")
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+// MARK: - 个人热点面板
+
+struct HotspotExpandedView: View {
+    @ObservedObject var model: IslandModel
+    let spec: WindowSpec
+
+    var body: some View {
+        let name = model.hotspotName.isEmpty ? (model.activeTransient()?.message ?? "个人热点") : model.hotspotName
+        HStack(spacing: 14) {
+            ZStack {
+                Circle().fill(Color(red: 0.24, green: 0.82, blue: 0.66).opacity(0.20)).frame(width: 42, height: 42)
+                Image(systemName: "personalhotspot")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundColor(Color(red: 0.36, green: 0.94, blue: 0.78))
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("个人热点已连接")
+                    .font(.system(size: 15.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.96))
+                Text(name)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundColor(.white.opacity(0.56))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            InfoPill(text: "热点")
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 8)
+        .frame(width: spec.size.width, height: spec.contentHeight)
+    }
 }
 
 // MARK: - 概览面板

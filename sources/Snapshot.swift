@@ -136,6 +136,50 @@ enum SnapshotRenderer {
                 model.transient = TransientActivity(expandedKind: .brightness, expiresAt: Date().addingTimeInterval(15))
                 model.expandedKind = .brightness
                 model.isExpanded = true
+            }),
+            ("15_expanded_call_incoming", .notch, { model in
+                model.applyCall(CallState(appName: "微信", bundleID: "com.tencent.xinWeChat", caller: "张三", callType: "语音通话", phase: .incoming, isVideo: false))
+            }),
+            ("16_expanded_call_active", .notch, { model in
+                model.applyCall(CallState(appName: "FaceTime 通话", bundleID: "com.apple.FaceTime", caller: "李四", callType: "视频通话", phase: .active, startedAt: Date().addingTimeInterval(-65), isVideo: true))
+                model.showCallActions()
+            }),
+            ("17_compact_call_active", .notch, { model in
+                model.applyCall(CallState(appName: "微信", bundleID: "com.tencent.xinWeChat", caller: "张三", callType: "语音通话", phase: .active, startedAt: Date().addingTimeInterval(-72)))
+            }),
+            ("18_expanded_focus", .notch, { model in
+                model.applyFocus(FocusState(active: true, name: "工作"))
+                model.summon(kind: .focus)
+            }),
+            ("19_expanded_privacy", .notch, { model in
+                model.applyCameraInUse(true)
+                model.applyMicrophoneInUse(true)
+                model.summon(kind: .privacy)
+            }),
+            ("20_compact_privacy", .notch, { model in
+                model.applyMicrophoneInUse(true)
+            }),
+            ("21_expanded_airpods", .notch, { model in
+                model.showAirPodsConnected(name: "AirPods Pro")
+                model.summon(kind: .airpods)
+            }),
+            ("22_compact_airpods", .notch, { model in
+                model.showAirPodsConnected(name: "AirPods Pro")
+            }),
+            ("23_expanded_low_battery", .notch, { model in
+                let low = BatteryState(available: true, level: 18, isCharging: false, isPluggedIn: false, isCharged: false, timeToFull: nil)
+                model.applyInitialBattery(low)
+                model.transient = TransientActivity(expandedKind: .lowBattery, expiresAt: Date().addingTimeInterval(15), battery: low)
+                model.expandedKind = .lowBattery
+                model.isExpanded = true
+            }),
+            ("24_expanded_hotspot", .notch, { model in
+                model.applyHotspot(active: true, name: "iPhone 个人热点")
+                model.summon(kind: .hotspot)
+            }),
+            ("25_expanded_recording_real", .notch, { model in
+                model.applyExternalRecording(active: true)
+                model.summon(kind: .recording)
             })
         ]
 
