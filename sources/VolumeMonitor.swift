@@ -21,6 +21,8 @@ private func volumePropertyListener(_ objectID: AudioObjectID,
 final class VolumeMonitor {
     var onChange: ((Double, Bool) -> Void)?
     var onDeviceChange: (() -> Void)?
+    /// 当前默认输出是否为 AirPlay（投屏）设备
+    private(set) var isDefaultOutputAirPlay = false
 
     private let systemObject = AudioObjectID(kAudioObjectSystemObject)
     private var deviceID: AudioDeviceID = kAudioObjectUnknown
@@ -50,6 +52,7 @@ final class VolumeMonitor {
                                               Unmanaged.passUnretained(self).toOpaque())
             defaultDeviceInstalled = false
         }
+        isDefaultOutputAirPlay = false
     }
 
     func current() -> (volume: Double, muted: Bool) {
@@ -69,6 +72,61 @@ final class VolumeMonitor {
         let muteStatus = AudioObjectGetPropertyData(deviceID, &muteAddr, 0, nil, &muteSize, &muteValue)
         let muted = muteStatus == noErr ? muteValue != 0 : false
         return (vol, muted)
+    }
+
+    /// 读取内置扬声器（本机）的音量与静音状态，供投屏期间保持原值显示
+    func localOutputCurrent() -> (volume: Double, muted: Bool)? {
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDevices,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(systemObject, &addr, 0, nil, &size) == noErr, size > 0 else { return nil }
+        let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        var devices = [AudioDeviceID](repeating: kAudioObjectUnknown, count: count)
+        guard AudioObjectGetPropertyData(systemObject, &addr, 0, nil, &size, &devices) == noErr else { return nil }
+        for device in devices where device != kAudioObjectUnknown {
+            guard transportType(of: device) == kAudioDeviceTransportTypeBuiltIn else { continue }
+            var streamAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyStreams,
+                                                        mScope: kAudioDevicePropertyScopeOutput,
+                                                        mElement: kAudioObjectPropertyElementMain)
+            var streamSize: UInt32 = 0
+            guard AudioObjectGetPropertyDataSize(device, &streamAddr, 0, nil, &streamSize) == noErr, streamSize > 0 else { continue }
+            if let state = readState(on: device) { return state }
+        }
+        return nil
+    }
+
+    private func transportType(of device: AudioDeviceID) -> UInt32 {
+        var value: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyTransportType,
+                                              mScope: kAudioObjectPropertyScopeGlobal,
+                                              mElement: kAudioObjectPropertyElementMain)
+        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value) == noErr else { return 0 }
+        return value
+    }
+
+    private func readState(on device: AudioDeviceID) -> (volume: Double, muted: Bool)? {
+        let vEl = findElement(for: kAudioDevicePropertyVolumeScalar,
+                              defaultElement: kAudioObjectPropertyElementMain,
+                              device: device)
+        let mEl = findElement(for: kAudioDevicePropertyMute,
+                              defaultElement: kAudioObjectPropertyElementMain,
+                              device: device)
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        var addr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyVolumeScalar,
+                                              mScope: kAudioObjectPropertyScopeOutput,
+                                              mElement: vEl)
+        guard AudioObjectGetPropertyData(device, &addr, 0, nil, &size, &value) == noErr else { return nil }
+        var muteValue: UInt32 = 0
+        var muteSize = UInt32(MemoryLayout<UInt32>.size)
+        var muteAddr = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyMute,
+                                                  mScope: kAudioObjectPropertyScopeOutput,
+                                                  mElement: mEl)
+        let muteStatus = AudioObjectGetPropertyData(device, &muteAddr, 0, nil, &muteSize, &muteValue)
+        let muted = muteStatus == noErr ? muteValue != 0 : false
+        return (Double(max(0, min(1, value))), muted)
     }
 
     func setVolume(_ value: Double) {
@@ -119,9 +177,11 @@ final class VolumeMonitor {
         let status = AudioObjectGetPropertyData(systemObject, &addr, 0, nil, &size, &device)
         guard status == noErr, device != kAudioObjectUnknown else {
             deviceID = kAudioObjectUnknown
+            isDefaultOutputAirPlay = false
             return
         }
         deviceID = device
+        isDefaultOutputAirPlay = transportType(of: device) == kAudioDeviceTransportTypeAirPlay
 
         volumeElement = findElement(for: kAudioDevicePropertyVolumeScalar, defaultElement: kAudioObjectPropertyElementMain)
         muteElement = findElement(for: kAudioDevicePropertyMute, defaultElement: kAudioObjectPropertyElementMain)
@@ -141,16 +201,19 @@ final class VolumeMonitor {
         }
     }
 
-    private func findElement(for selector: AudioObjectPropertySelector, defaultElement: UInt32) -> UInt32 {
+    private func findElement(for selector: AudioObjectPropertySelector,
+                             defaultElement: UInt32,
+                             device: AudioDeviceID? = nil) -> UInt32 {
+        let target = device ?? deviceID
         let candidates: [UInt32] = [kAudioObjectPropertyElementMain, 1, 2, 3, 4, 5, 6, 7, 8]
         for element in candidates {
             var addr = AudioObjectPropertyAddress(mSelector: selector,
                                                   mScope: kAudioObjectPropertyScopeOutput,
                                                   mElement: element)
-            if AudioObjectHasProperty(deviceID, &addr) {
+            if AudioObjectHasProperty(target, &addr) {
                 var value: Float32 = 0
                 var size = UInt32(MemoryLayout<Float32>.size)
-                if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &value) == noErr {
+                if AudioObjectGetPropertyData(target, &addr, 0, nil, &size, &value) == noErr {
                     return element
                 }
             }

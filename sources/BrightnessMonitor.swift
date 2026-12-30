@@ -13,7 +13,7 @@ final class BrightnessMonitor {
     private var handle: UnsafeMutableRawPointer?
     private var getFn: GetFn?
     private var setFn: SetFn?
-    private var displayID: CGDirectDisplayID = CGMainDisplayID()
+    private var displayID: CGDirectDisplayID = DisplayEnvironment.preferredBrightnessDisplayID()
     private var lastBrightness: Double = -1
     private var suppressUntil = Date.distantPast
     private var pollTimer: Timer?
@@ -48,7 +48,7 @@ final class BrightnessMonitor {
     func start() {
         guard !started else { return }
         started = true
-        displayID = CGMainDisplayID()
+        displayID = DisplayEnvironment.preferredBrightnessDisplayID()
         lastBrightness = readRaw() ?? -1
         let timer = Timer(timeInterval: 0.2, repeats: true) { [weak self] _ in
             self?.poll()
@@ -64,14 +64,15 @@ final class BrightnessMonitor {
         pollTimer = nil
     }
 
-    /// 屏幕参数变化后重新绑定主显示器并静默同步当前亮度
+    /// 屏幕参数变化后重新绑定内置显示屏并静默同步当前亮度（AirPlay 投屏时仍读取内置屏）
     func refreshDisplay() {
-        displayID = CGMainDisplayID()
+        displayID = DisplayEnvironment.preferredBrightnessDisplayID()
         lastBrightness = readRaw() ?? -1
     }
 
     func setBrightness(_ value: Double) {
         guard let setFn else { return }
+        displayID = DisplayEnvironment.preferredBrightnessDisplayID()
         let clamped = Float(max(0, min(1, value)))
         suppressUntil = Date().addingTimeInterval(0.45)
         lastBrightness = Double(clamped)

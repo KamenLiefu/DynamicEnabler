@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""将 DynamicEnabler v0.0.1 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
+"""将 DynamicEnabler v0.0.2 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
 
 用法：
     cd DynamicEnabler
@@ -24,7 +24,7 @@ API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
 OWNER = "KamenLiefu"
 REPO = "DynamicEnabler"
-VERSION = "0.0.1"
+VERSION = "0.0.2"
 TAG = "v" + VERSION
 DMG_NAME = "DynamicEnabler-" + VERSION + ".dmg"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -131,7 +131,7 @@ def upload_source(token, files):
         with open(os.path.join(ROOT, "README.md"), "rb") as f:
             initial_content = f.read()
         request("PUT", f"{API}/repos/{OWNER}/{REPO}/contents/README.md", token, data={
-            "message": "chore: initialize repository for v0.0.1",
+            "message": "chore: initialize repository for v" + VERSION,
             "content": base64.b64encode(initial_content).decode("ascii"),
         })
         ref = request("GET", f"{API}/repos/{OWNER}/{REPO}/git/ref/heads/main", token)
@@ -162,7 +162,7 @@ def upload_source(token, files):
         tree_payload["base_tree"] = base_tree
     tree = request("POST", f"{API}/repos/{OWNER}/{REPO}/git/trees", token, data=tree_payload)
     commit_payload = {
-        "message": "Release v0.0.1: macOS Dynamic Island (pure userspace, SIP stays enabled)",
+        "message": "Release v%s: macOS Dynamic Island (pure userspace, SIP stays enabled)" % VERSION,
         "tree": tree["sha"],
     }
     if parent_sha:

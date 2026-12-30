@@ -401,7 +401,7 @@ struct CompactView: View {
                 Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundColor(accentGreen)
             }.frame(width: 26, height: 26)
         case .charging:
-            let b = model.activeTransient()?.battery ?? model.battery
+            let b = model.displayedBattery
             let chargingColor = (b.isCharging || b.isCharged) ? accentGreen : accentBlue
             ZStack {
                 Circle().fill(chargingColor.opacity(0.18))
@@ -470,7 +470,7 @@ struct CompactView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundColor(accentGreen)
         case .charging:
-            let b = model.activeTransient()?.battery ?? model.battery
+            let b = model.displayedBattery
             Text("\(b.level)%")
                 .font(.system(size: 15, weight: .semibold, design: .rounded))
                 .monospacedDigit()
@@ -824,16 +824,17 @@ struct ChargingExpandedView: View {
     let spec: WindowSpec
 
     var body: some View {
-        let b = model.activeTransient()?.battery ?? model.battery
+        let b = model.displayedBattery
         let level = max(0, min(100, b.level))
         let fraction = Double(level) / 100.0
         let statusText: String = {
-            if b.isCharged { return "电池已充满" }
+            if b.isCharged { return "电池已充满 · 未充电" }
             if b.isCharging {
                 if let minutes = b.timeToFull { return "正在充电 · 约 \(minutes) 分钟充满" }
                 return "正在充电"
             }
-            return b.isPluggedIn ? "已接通电源" : "使用电池"
+            if b.isPluggedIn { return "已接通电源 · 未充电" }
+            return "使用电池 · 未充电"
         }()
         HStack(spacing: 16) {
             ZStack {

@@ -206,6 +206,7 @@ struct TransientActivity: Equatable {
     var minimal: Bool = false
     var message: String? = nil
     var battery: BatteryState? = nil
+    var isDemo: Bool = false
 }
 
 // MARK: - 可点击控件

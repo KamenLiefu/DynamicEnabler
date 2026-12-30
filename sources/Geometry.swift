@@ -1,6 +1,38 @@
 import AppKit
 import CoreGraphics
 
+/// 投屏 / 镜像环境检测与内置屏选择
+enum DisplayEnvironment {
+    static func onlineDisplayIDs() -> [CGDirectDisplayID] {
+        var count: UInt32 = 0
+        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else {
+            return [CGMainDisplayID()]
+        }
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        var actual: UInt32 = 0
+        guard CGGetOnlineDisplayList(count, &ids, &actual) == .success else {
+            return [CGMainDisplayID()]
+        }
+        return Array(ids.prefix(Int(actual)))
+    }
+
+    /// 是否存在处于镜像状态的非内置显示器（AirPlay 投屏 / 投影仪镜像）
+    static func isMirroringToExternalDisplay() -> Bool {
+        onlineDisplayIDs().contains { id in
+            CGDisplayIsBuiltin(id) == 0 && CGDisplayIsInMirrorSet(id) != 0
+        }
+    }
+
+    /// 亮度控制优先使用内置显示屏，避免 AirPlay 虚拟屏成为主屏后读取失败
+    static func preferredBrightnessDisplayID() -> CGDirectDisplayID {
+        let ids = onlineDisplayIDs()
+        if let builtin = ids.first(where: { CGDisplayIsBuiltin($0) != 0 }) {
+            return builtin
+        }
+        return CGMainDisplayID()
+    }
+}
+
 struct ScreenInfo: Equatable {
     let id: CGDirectDisplayID
     let frame: CGRect

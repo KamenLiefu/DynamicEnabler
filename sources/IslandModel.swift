@@ -12,6 +12,7 @@ final class IslandModel: ObservableObject {
     @Published var lyricsTrackKey: String = ""
     @Published var timer = TimerState()
     @Published var battery = BatteryState()
+    @Published var projectionActive: Bool = false
     @Published var volume: Double = 0.5
     @Published var muted: Bool = false
     @Published var brightness: Double = 0.5
@@ -602,34 +603,96 @@ final class IslandModel: ObservableObject {
 
     // MARK: - 电池
 
+    /// 面板显示的电池状态：演示面板使用演示数据，其余情况始终使用实时状态
+    var displayedBattery: BatteryState {
+        if let t = activeTransient(), t.expandedKind == .charging, t.isDemo, let demo = t.battery {
+            return demo
+        }
+        if battery.available { return battery }
+        return activeTransient()?.battery ?? battery
+    }
+
+    private func normalizedBattery(_ raw: BatteryState) -> BatteryState {
+        var s = raw
+        guard s.available else {
+            s.isCharging = false
+            s.isPluggedIn = false
+            s.isCharged = false
+            s.timeToFull = nil
+            return s
+        }
+        s.level = max(0, min(100, s.level))
+        if !s.isPluggedIn {
+            s.isCharging = false
+            s.isCharged = false
+        }
+        if s.isCharged {
+            s.isCharging = false
+        }
+        if !s.isCharging {
+            s.timeToFull = nil
+        }
+        return s
+    }
+
+    private func syncChargingTransientBattery(_ state: BatteryState, extendTo date: Date? = nil) {
+        guard var t = transient, t.expandedKind == .charging, !t.isDemo else { return }
+        t.battery = state
+        if let date { t.expiresAt = max(t.expiresAt, date) }
+        transient = t
+    }
+
     func applyInitialBattery(_ state: BatteryState) {
-        battery = state
+        let normalized = normalizedBattery(state)
+        battery = normalized
+        syncChargingTransientBattery(normalized)
         recompute()
     }
 
     func applyExternalBattery(_ state: BatteryState) {
+        let now = Date()
         let previous = battery
+        let state = normalizedBattery(state)
         battery = state
-        let powerChanged = state.available && previous.available && state.isPluggedIn != previous.isPluggedIn
-        let chargingStarted = state.available && state.isCharging && (!previous.isCharging || !previous.isPluggedIn || !previous.available)
-        let becameFull = state.available && state.isCharged && !previous.isCharged
-        if powerChanged || chargingStarted || becameFull {
-            let eventText: String
-            if becameFull {
-                eventText = "电池已充满"
-            } else if state.isCharging {
-                eventText = "开始充电"
-            } else if state.isPluggedIn {
-                eventText = "已接通电源"
-            } else {
-                eventText = "已断开电源，使用电池"
-            }
+        guard state.available else { recompute(); return }
+        // 演示面板展示期间不覆盖演示数据，仅同步真实电池状态
+        if let t = transient, t.isDemo {
+            recompute()
+            return
+        }
+        let unplugged = previous.available && previous.isPluggedIn && !state.isPluggedIn
+        let plugged = previous.available && !previous.isPluggedIn && state.isPluggedIn
+        let chargingStarted = state.isCharging && (!previous.isCharging || !previous.isPluggedIn || !previous.available)
+        let chargingStopped = previous.isCharging && !state.isCharging && state.isPluggedIn && !state.isCharged
+        let becameFull = state.isCharged && !previous.isCharged
+
+        let eventText: String?
+        if becameFull {
+            eventText = "电池已充满（未充电）"
+        } else if chargingStarted {
+            eventText = "正在充电"
+        } else if unplugged {
+            eventText = "已断开电源 · 未充电"
+        } else if chargingStopped {
+            eventText = "已接通电源 · 未充电"
+        } else if plugged {
+            eventText = state.isCharged ? "电池已充满（未充电）" : "已接通电源 · 未充电"
+        } else {
+            eventText = nil
+        }
+
+        if let eventText {
+            let expiry = now.addingTimeInterval(4.0)
             if isExpanded {
+                syncChargingTransientBattery(state, extendTo: expiry)
                 Log.write("电源事件: \(eventText)（保持当前展开面板）")
             } else {
-                transient = TransientActivity(expandedKind: .charging, expiresAt: Date().addingTimeInterval(4.0), battery: state)
+                transient = TransientActivity(expandedKind: .charging, expiresAt: expiry, battery: state)
                 Log.write("电源事件: \(eventText)，显示电池状态")
             }
+        } else {
+            // 电量变化或状态刷新时，保持电池面板数据实时准确
+            syncChargingTransientBattery(state)
         }
         recompute()
     }
@@ -742,7 +805,7 @@ final class IslandModel: ObservableObject {
     func startDemoCharging(expanded: Bool = true) {
         clearNotificationQueue()
         let demo = BatteryState(available: true, level: 76, isCharging: true, isPluggedIn: true, isCharged: false, timeToFull: 42)
-        transient = TransientActivity(expandedKind: .charging, expiresAt: Date().addingTimeInterval(15), battery: demo)
+        transient = TransientActivity(expandedKind: .charging, expiresAt: Date().addingTimeInterval(15), battery: demo, isDemo: true)
         expandedKind = .charging
         isExpanded = expanded
         Log.write("演示: 充电")

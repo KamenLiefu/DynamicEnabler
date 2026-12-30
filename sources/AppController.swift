@@ -65,6 +65,7 @@ final class AppController: NSObject {
     private var dragStore: WindowSpecStore? = nil
     private var stateTicks = 0
     private var didAutoPromptPermissions = false
+    private var lastProjectionActive = false
 
     private var hoverHotEnteredAt: Date? = nil
     private var hoverExpandEnteredAt: Date? = nil
@@ -94,14 +95,25 @@ final class AppController: NSObject {
         }
 
         volumeMonitor.onChange = { [weak self] level, muted in
-            self?.model.applyExternalVolume(level: level, muted: muted)
+            guard let self else { return }
+            self.updateProjectionState()
+            // 投屏 / 默认输出切换到 AirPlay 时，不自动同步其音量与静音状态
+            guard !self.isVolumeSyncFrozen else { return }
+            self.model.applyExternalVolume(level: level, muted: muted)
         }
-        volumeMonitor.onDeviceChange = {
-            Log.write("默认输出设备发生变化")
+        volumeMonitor.onDeviceChange = { [weak self] in
+            guard let self else { return }
+            Log.write("默认输出设备发生变化（AirPlay=\(self.volumeMonitor.isDefaultOutputAirPlay ? "是" : "否")）")
+            self.updateProjectionState()
         }
         volumeMonitor.start()
-        let initialVolume = volumeMonitor.current()
-        model.applyInitialVolume(level: initialVolume.volume, muted: initialVolume.muted)
+        updateProjectionState()
+        if isVolumeSyncFrozen, let local = volumeMonitor.localOutputCurrent() {
+            model.applyInitialVolume(level: local.volume, muted: local.muted)
+        } else {
+            let initialVolume = volumeMonitor.current()
+            model.applyInitialVolume(level: initialVolume.volume, muted: initialVolume.muted)
+        }
         model.volumeApplyHandler = { [weak self] level, muted in
             self?.volumeMonitor.setVolume(level)
             self?.volumeMonitor.setMuted(muted)
@@ -113,7 +125,10 @@ final class AppController: NSObject {
             model.applyInitialBrightness(level: 0.5, available: false)
         }
         brightnessMonitor.onChange = { [weak self] level in
-            self?.model.applyExternalBrightness(level: level)
+            guard let self else { return }
+            // 投屏 / 镜像时保持当前亮度不变
+            guard !self.isScreenProjecting else { return }
+            self.model.applyExternalBrightness(level: level)
         }
         brightnessMonitor.start()
         model.brightnessApplyHandler = { [weak self] value in
@@ -128,14 +143,23 @@ final class AppController: NSObject {
         model.onTransientEnded = { [weak self] kind in
             guard let self else { return }
             if kind == .volume {
+                guard !self.isVolumeSyncFrozen else { return }
                 let current = self.volumeMonitor.current()
                 self.model.applyInitialVolume(level: current.volume, muted: current.muted)
             }
             if kind == .charging {
                 self.model.applyInitialBattery(PowerMonitor.readState())
             }
-            if kind == .brightness, let level = self.brightnessMonitor.current() {
-                self.model.applyInitialBrightness(level: level, available: true)
+            if kind == .brightness {
+                if self.isScreenProjecting {
+                    if !self.model.brightnessAvailable, let level = self.brightnessMonitor.current() {
+                        self.model.applyInitialBrightness(level: level, available: true)
+                    }
+                    return
+                }
+                if let level = self.brightnessMonitor.current() {
+                    self.model.applyInitialBrightness(level: level, available: true)
+                }
             }
         }
 
@@ -657,15 +681,42 @@ final class AppController: NSObject {
         }
     }
 
+    private var isScreenProjecting: Bool {
+        DisplayEnvironment.isMirroringToExternalDisplay()
+    }
+
+    /// 投屏（AirPlay / 镜像）期间冻结音量自动同步，避免默认输出切换导致音量被改写成 0/静音
+    private var isVolumeSyncFrozen: Bool {
+        isScreenProjecting || volumeMonitor.isDefaultOutputAirPlay
+    }
+
+    private func updateProjectionState() {
+        let active = isScreenProjecting || volumeMonitor.isDefaultOutputAirPlay
+        if model.projectionActive != active {
+            model.projectionActive = active
+            Log.write(active ? "检测到投屏/屏幕镜像：亮度与音量保持当前值，不自动调整" : "投屏/屏幕镜像结束：恢复亮度与音量同步")
+            StateFile.write(model: model)
+        }
+        lastProjectionActive = active
+    }
+
     private func refreshAll(showLog: Bool) {
         model.screenInfos = ScreenGeometry.currentScreens()
-        let vol = volumeMonitor.current()
-        model.applyInitialVolume(level: vol.volume, muted: vol.muted)
+        updateProjectionState()
+        if !isVolumeSyncFrozen {
+            let vol = volumeMonitor.current()
+            model.applyInitialVolume(level: vol.volume, muted: vol.muted)
+        }
         model.applyInitialBattery(PowerMonitor.readState())
         brightnessMonitor.refreshDisplay()
-        if let level = brightnessMonitor.current() {
+        if isScreenProjecting {
+            // 投屏中保持已有亮度与可用状态，不重置为默认 50%
+            if !model.brightnessAvailable, let level = brightnessMonitor.current() {
+                model.applyInitialBrightness(level: level, available: true)
+            }
+        } else if let level = brightnessMonitor.current() {
             model.applyInitialBrightness(level: level, available: true)
-        } else {
+        } else if !model.brightnessAvailable {
             model.applyInitialBrightness(level: 0.5, available: false)
         }
         model.refreshScreens()
