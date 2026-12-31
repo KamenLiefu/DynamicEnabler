@@ -1025,6 +1025,16 @@ final class CallMonitor {
         return false
     }
 
+    /// 微信/钉钉里的图片、视频、朋友圈等普通内容窗口，不是通话窗口
+    private func isNonCallContentViewerTitle(_ lower: String) -> Bool {
+        let trimmed = lower.trimmingCharacters(in: .whitespacesAndNewlines)
+        let exactOrPrefix = ["图片和视频", "图片查看", "图片预览", "视频播放", "视频预览", "视频号", "朋友圈", "聊天文件", "聊天记录", "小程序", "公众号", "看一看", "直播", "表情", "文件传输助手", "视频播放器", "图片浏览器"]
+        if exactOrPrefix.contains(where: { trimmed == $0 || trimmed.hasPrefix($0) }) { return true }
+        let mediaTitles: Set<String> = ["图片", "视频", "照片", "相册", "图片和视频", "视频号"]
+        if mediaTitles.contains(trimmed) { return true }
+        return false
+    }
+
     private func poll() {
         let now = Date()
         let deviceMicActive = micInUseProvider?() ?? false
@@ -1079,6 +1089,10 @@ final class CallMonitor {
                 let title = windowIndex < titles.count ? titles[windowIndex] : axStringValue(window, kAXTitleAttribute as String)
                 let lowerTitle = title.lowercased()
                 let titleIsCall = callKeywords.contains(where: { lowerTitle.contains($0) })
+                // 微信内点击图片/播放视频会打开标题为“图片和视频”等普通内容窗口，直接跳过，避免误判为通话
+                if isNonCallContentViewerTitle(lowerTitle) && !titleIsCall {
+                    continue
+                }
                 // 仅对可能是通话窗口的窗口做深度遍历，避免每秒扫描微信/钉钉主窗口导致高 CPU：
                 // 1) 标题包含通话关键词；2) FaceTime 窗口；3) 麦克风/摄像头正在占用或已有通话状态；4) 通话应用在前台且存在非主窗口
                 let isFaceTimeApp = bundle == "com.apple.FaceTime"
@@ -1107,26 +1121,28 @@ final class CallMonitor {
                 guard windowLooksLikeCall else {
                     // 兜底：微信/钉钉等客户端通话窗口可能使用自绘界面，辅助功能树没有挂断/静音按钮文字。
                     // 此时若通话应用在前台、麦克风或摄像头正在占用，并且存在独立窗口（非聊天主窗口），按通话中处理。
+                    // 不能仅凭“应用在前台 + 多个窗口”判断通话：微信查看图片/播放视频也会出现新窗口。
+                    // 兜底必须存在真实通话媒体证据：该通话进程占用麦克风输入，或摄像头正在工作。
                     let appAudio: (input: Bool, output: Bool) = bundle == frontmostBundle ? frontProcessAudio : (audioActivityProvider?(bundle) ?? (input: false, output: false))
-                    let frontWindowSignal = appIsFrontmost && windows.count >= 2
                     let bidirectionalCall = globalBidirectionalCall || (appAudio.input && appAudio.output)
-                    let mediaSignal = micActive || cameraActive || appAudio.input || bidirectionalCall
-                    let ringSignal = appIsFrontmost && windows.count >= 2 && (appAudio.output || outputActive)
+                    let callProcessInput = appAudio.input
+                    let hasCallMediaEvidence = callProcessInput || cameraActive
                     let windowEligible = bundle == frontmostBundle || micActive || cameraActive || appAudio.input
-                    // 微信/钉钉主窗口标题也可能是通用标题（如“微信 (窗口)”），但双向音频占用或响铃 + 多窗口仍可信为通话
-                    let genericTitleButCall = isGenericWindow && appIsFrontmost && (bidirectionalCall || (windows.count >= 2 && (appAudio.output || outputActive)))
-                    if (mediaSignal || frontWindowSignal || ringSignal), windowEligible, (!isGenericWindow || genericTitleButCall), fallbackCandidate == nil {
+                    // 微信/钉钉主窗口标题也可能是通用标题（如“微信 (窗口)”），但需有真实媒体占用才可信为通话
+                    let genericTitleButCall = isGenericWindow && appIsFrontmost && (bidirectionalCall || callProcessInput)
+                    let videoCallEvidence = cameraActive || combinedLower.contains("视频通话") || combinedLower.contains("视频聊天") || combinedLower.contains("videocall") || combinedLower.contains("video call") || combinedLower.contains("facetime video")
+                    if hasCallMediaEvidence, windowEligible, (!isGenericWindow || genericTitleButCall), fallbackCandidate == nil {
                         var caller = isGenericWindow ? "正在通话" : extractCaller(title: title, nodes: nodes, appName: appName)
                         if caller.isEmpty || caller == "未知来电" { caller = "通话中" }
                         var fb = CallState(appName: appName,
                                            bundleID: bundle,
                                            caller: caller,
-                                           callType: (cameraActive || combinedLower.contains("视频") || combinedLower.contains("video")) ? "视频通话" : "语音通话",
+                                           callType: videoCallEvidence ? "视频通话" : "语音通话",
                                            phase: .active,
                                            startedAt: now,
                                            isMuted: false,
                                            speakerOn: false,
-                                           isVideo: cameraActive || combinedLower.contains("视频") || combinedLower.contains("video"),
+                                           isVideo: videoCallEvidence,
                                            pid: app.processIdentifier)
                         if let existing = current, existing.bundleID == bundle || existing.appName == appName {
                             fb.startedAt = existing.startedAt ?? now
