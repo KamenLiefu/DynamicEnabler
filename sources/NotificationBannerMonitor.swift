@@ -154,7 +154,15 @@ final class NotificationBannerMonitor {
     private func findBanners(in element: AXUIElement, depth: Int) -> [BannerCandidate] {
         if depth > 12 { return [] }
         let subrole = stringAttribute(element, "AXSubrole")
-        if subrole == "AXNotificationCenterBanner" || subrole == "AXNotificationCenterAlert" {
+        let lowerSubrole = subrole.lowercased()
+        let role = stringAttribute(element, "AXRole")
+        let knownBanner = subrole == "AXNotificationCenterBanner"
+            || subrole == "AXNotificationCenterAlert"
+            || lowerSubrole.contains("notification")
+            || (lowerSubrole.contains("communication") && (lowerSubrole.contains("alert") || lowerSubrole.contains("banner") || lowerSubrole.contains("call")))
+            || lowerSubrole.contains("callalert")
+        let callAlertWindow = (role == "AXWindow" || lowerSubrole.contains("alert") || lowerSubrole.contains("dialog")) && hasCallActionButtons(element)
+        if knownBanner || callAlertWindow {
             if let banner = parseBanner(element) {
                 return [BannerCandidate(data: banner, element: element)]
             }
@@ -166,6 +174,30 @@ final class NotificationBannerMonitor {
             result.append(contentsOf: findBanners(in: child, depth: depth + 1))
         }
         return result
+    }
+
+    private func hasCallActionButtons(_ element: AXUIElement, depth: Int = 0) -> Bool {
+        if depth > 6 { return false }
+        let role = stringAttribute(element, "AXRole")
+        if role == "AXButton" {
+            let labels = [
+                stringAttribute(element, "AXTitle"),
+                stringAttribute(element, "AXDescription"),
+                stringAttribute(element, "AXValue"),
+                stringAttribute(element, "AXIdentifier"),
+                stringAttribute(element, "AXHelp")
+            ].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+            let keywords = ["接听", "拒绝", "挂断", "answer", "accept", "decline", "reject", "hang up", "hangup"]
+            if labels.contains(where: { label in keywords.contains(where: { label == $0 || label.contains($0) }) }) {
+                return true
+            }
+        }
+        if let children = attribute(element, "AXChildren") as? [AXUIElement] {
+            for child in children {
+                if hasCallActionButtons(child, depth: depth + 1) { return true }
+            }
+        }
+        return false
     }
 
     private func parseBanner(_ element: AXUIElement) -> BannerData? {

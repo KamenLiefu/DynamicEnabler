@@ -1714,11 +1714,73 @@ struct OverviewExpandedView: View {
                     .lineLimit(1)
             }
             Spacer(minLength: 0)
+            UpdateChip(model: model, store: store)
         }
         .padding(.horizontal, 20)
         .padding(.top, 2)
         .padding(.bottom, 8)
         .frame(width: spec.size.width, height: spec.contentHeight)
+    }
+}
+
+struct UpdateChip: View {
+    @ObservedObject var model: IslandModel
+    @ObservedObject var store: WindowSpecStore
+
+    var body: some View {
+        let update = model.update
+        let hover = store.hoveredControl == .updateAction
+        let pressed = model.pressedControl == .updateAction
+        let tint: Color = {
+            switch update.phase {
+            case .idle, .checking, .upToDate:
+                return Color.white.opacity(0.10)
+            case .available, .downloading:
+                return Color(red: 0.20, green: 0.50, blue: 1.0).opacity(0.72)
+            case .downloaded:
+                return Color(red: 0.16, green: 0.72, blue: 0.42).opacity(0.78)
+            case .failed:
+                return Color(red: 0.92, green: 0.35, blue: 0.28).opacity(0.72)
+            }
+        }()
+        let iconColor: Color = {
+            switch update.phase {
+            case .downloaded, .upToDate:
+                return Color(red: 0.48, green: 0.96, blue: 0.72)
+            case .failed:
+                return Color(red: 1.0, green: 0.68, blue: 0.62)
+            case .available, .downloading:
+                return Color(red: 0.62, green: 0.84, blue: 1.0)
+            default:
+                return Color.white.opacity(0.68)
+            }
+        }()
+        HStack(spacing: 4) {
+            Image(systemName: update.chipIcon)
+                .font(.system(size: 9.5, weight: .bold))
+                .foregroundColor(iconColor)
+            Text(update.chipTitle)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundColor(.white.opacity(pressed ? 1.0 : 0.90))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 24)
+        .background(
+            Capsule()
+                .fill(tint)
+                .overlay(Capsule().fill(Color.white.opacity(pressed ? 0.16 : (hover ? 0.08 : 0.0))))
+        )
+        .overlay(
+            Capsule()
+                .trim(from: 0, to: max(0.02, update.phase == .downloading ? update.progress : 0))
+                .stroke(Color.white.opacity(update.phase == .downloading ? 0.75 : 0), lineWidth: 1.4)
+        )
+        .controlHitArea(.updateAction)
+        .scaleEffect(pressed ? 0.95 : 1.0)
+        .animation(.easeOut(duration: 0.12), value: hover)
+        .help("当前版本 v\(update.currentVersion)")
+        .fixedSize()
     }
 }
 

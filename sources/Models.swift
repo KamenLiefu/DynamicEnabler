@@ -308,6 +308,7 @@ enum ControlID: String, Hashable {
     case callHangup
     case callMute
     case callSpeaker
+    case updateAction
 }
 
 // MARK: - 窗口外观描述

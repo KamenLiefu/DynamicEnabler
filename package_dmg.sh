@@ -5,7 +5,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP="$ROOT/build/DynamicEnabler.app"
 DIST="$ROOT/dist"
-VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Info.plist" 2>/dev/null || echo 0.0.4)"
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT/Info.plist" 2>/dev/null || echo 0.0.5)"
 DMG="$DIST/DynamicEnabler-${VERSION}.dmg"
 
 bash "$ROOT/build.sh"
@@ -28,6 +28,8 @@ cat > "$STAGE/使用说明.txt" <<'EOF'
 授权后无需重启应用，几秒内自动生效；SIP 始终保持开启。
 
 鼠标移到屏幕顶部刘海区域即可显示灵动岛，移开自动收起。
+
+应用支持从 GitHub 自动检查并同步下载新版本；可在灵动岛概览面板或菜单栏“检查 GitHub 更新”中查看更新状态。
 EOF
 
 mkdir -p "$DIST"

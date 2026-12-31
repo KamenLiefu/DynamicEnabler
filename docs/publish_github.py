@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""将 DynamicEnabler v0.0.4 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
+"""将 DynamicEnabler v0.0.5 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
 
 用法：
     cd DynamicEnabler
@@ -24,7 +24,7 @@ API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
 OWNER = "KamenLiefu"
 REPO = "DynamicEnabler"
-VERSION = "0.0.4"
+VERSION = "0.0.5"
 TAG = "v" + VERSION
 DMG_NAME = "DynamicEnabler-" + VERSION + ".dmg"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -32,7 +32,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXCLUDE_DIRS = {".git", "build", "dist", "previews", "__pycache__"}
 EXCLUDE_FILES = {".DS_Store"}
 
-DESCRIPTION = "macOS 灵动岛（纯用户态实现，不需要修改 SIP，SIP 保持开启）：媒体封面与歌词同步、实时通知、音量亮度、充电提示与动态效果"
+DESCRIPTION = "macOS 灵动岛（纯用户态实现，不需要修改 SIP，SIP 保持开启）：媒体封面与歌词同步、实时通知、音量亮度、微信钉钉通话接管、GitHub 自动更新与系统状态提示"
 
 
 def fail(message, body=None):

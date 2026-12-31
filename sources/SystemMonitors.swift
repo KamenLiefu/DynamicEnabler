@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import CoreAudio
 import CoreMediaIO
+import Darwin
 import Foundation
 import SystemConfiguration
 
@@ -205,6 +206,8 @@ final class SystemStatusMonitor {
                 }
             }
         }
+
+        pollProcessAudio()
 
         if airpods != lastAirPodsName {
             let previous = lastAirPodsName
@@ -754,14 +757,83 @@ final class CallMonitor {
     private var started = false
     private var current: CallState?
     private var lastNotificationAt = Date.distantPast
+    private var lastCardSeenAt = Date.distantPast
     private var missedPolls = 0
     private var pollCounter = 0
+
+    private struct CallCardWindow {
+        let appName: String
+        let bundleID: String
+        let frame: CGRect
+        let ownerPID: pid_t
+        let layer: Int
+        let windowID: CGWindowID
+        let alpha: Float
+    }
+
+    private struct HiddenCallCard {
+        let appName: String
+        let bundleID: String
+        let frame: CGRect
+        let ownerPID: pid_t
+        let windowID: CGWindowID
+        let originalAlpha: Float
+        let hiddenAppPID: pid_t?
+        let hiddenWindow: AXUIElement?
+        let at: Date
+    }
+
+    private var hiddenCard: HiddenCallCard? = nil
+    private var cardHiddenAt = Date.distantPast
+    private var cardOwnerPID: pid_t = 0
+
+    /// 检测微信/钉钉悬浮在右上角的自绘来电卡片（这类窗口通常不是标准 AX 窗口，需用 CGWindowList 识别）
+    private func callCardWindows() -> [CallCardWindow] {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+        var pidMap: [pid_t: (String, String)] = [:]
+        for app in NSWorkspace.shared.runningApplications {
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            let name = (app.localizedName ?? "").lowercased()
+            let exe = (app.executableURL?.lastPathComponent ?? "").lowercased()
+            let isWeChat = bid.contains("xinwechat") || bid.contains("wechatappex") || bid.contains("wechat") || name.contains("wechat") || name.contains("微信") || exe.contains("wechat") || exe.contains("微信")
+            let isDing = bid.contains("dingtalk") || name.contains("dingtalk") || name.contains("钉钉") || exe.contains("dingtalk") || exe.contains("钉钉")
+            if isWeChat {
+                pidMap[app.processIdentifier] = ("微信", "com.tencent.xinWeChat")
+            } else if isDing {
+                pidMap[app.processIdentifier] = ("钉钉", "com.alibaba.DingTalkMac")
+            }
+        }
+        guard !pidMap.isEmpty else { return [] }
+        let screenWidth = NSScreen.main?.frame.width ?? 1512
+        var result: [CallCardWindow] = []
+        for w in list {
+            guard let pid = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, let info = pidMap[pid] else { continue }
+            let layer = (w[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0
+            guard layer >= 0 && layer <= 100 else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05 else { continue }
+            guard let b = w[kCGWindowBounds as String] as? [String: Any],
+                  let x = (b["X"] as? NSNumber)?.doubleValue,
+                  let y = (b["Y"] as? NSNumber)?.doubleValue,
+                  let width = (b["Width"] as? NSNumber)?.doubleValue,
+                  let height = (b["Height"] as? NSNumber)?.doubleValue else { continue }
+            // 只识别类似右上角来电卡片的宽扁小窗口，避免误判聊天主窗口/小程序窗口
+            guard width >= 220, width <= 680, height >= 56, height <= 300, width >= height * 1.15 else { continue }
+            guard x + width > Double(screenWidth) * 0.5, y < 340 else { continue }
+            let windowID = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            result.append(CallCardWindow(appName: info.0, bundleID: info.1, frame: CGRect(x: x, y: y, width: width, height: height), ownerPID: pid, layer: layer, windowID: windowID, alpha: Float(alpha)))
+        }
+        return result
+    }
 
     private let callBundleIDs: Set<String> = [
         "com.apple.FaceTime",
         "com.tencent.xinWeChat",
         "com.tencent.flue.WeChatAppEx",
         "com.alibaba.DingTalkMac",
+        "com.alibaba.DingTalk",
+        "com.alibaba.DingTalkMacApp",
+        "com.alibaba.DingTalkCall",
         "com.tencent.WeWorkMac",
         "com.tencent.qq",
         "com.tencent.meeting",
@@ -776,6 +848,9 @@ final class CallMonitor {
         "com.tencent.xinWeChat": "微信",
         "com.tencent.flue.WeChatAppEx": "微信",
         "com.alibaba.DingTalkMac": "钉钉",
+        "com.alibaba.DingTalk": "钉钉",
+        "com.alibaba.DingTalkMacApp": "钉钉",
+        "com.alibaba.DingTalkCall": "钉钉",
         "com.tencent.WeWorkMac": "企业微信",
         "com.tencent.qq": "QQ",
         "com.tencent.meeting": "腾讯会议",
@@ -786,11 +861,11 @@ final class CallMonitor {
     ]
 
     private let callKeywords = ["语音通话", "视频通话", "通话中", "正在通话", "语音聊天", "视频聊天", "正在呼叫", "呼叫中", "邀请你进行", "facetime 通话", "facetime 视频", "facetime 音频", "incoming call", "voice call", "video call", "on call"]
-    private let incomingKeywords = ["接听", "接受", "answer", "accept", "接听来电", "同意接听"]
-    private let hangupKeywords = ["挂断", "结束通话", "结束呼叫", "hang up", "hangup", "end call", "挂断电话"]
-    private let rejectKeywords = ["拒绝", "忽略", "拒绝来电", "decline"]
-    private let muteKeywords = ["静音", "取消静音", "mute", "unmute"]
-    private let speakerKeywords = ["扬声器", "免提", "音频路由", "扬声器模式", "speaker", "audio route"]
+    private let incomingKeywords = ["接听", "接受", "answer", "accept", "接听来电", "同意接听", "接听电话"]
+    private let hangupKeywords = ["挂断", "结束通话", "结束呼叫", "hang up", "hangup", "end call", "挂断电话", "结束"]
+    private let rejectKeywords = ["拒绝", "忽略", "拒绝来电", "decline", "reject"]
+    private let muteKeywords = ["静音", "取消静音", "mute", "unmute", "关闭麦克风", "开启麦克风"]
+    private let speakerKeywords = ["扬声器", "免提", "音频路由", "扬声器模式", "speaker", "audio route", "听筒", "外放"]
 
     func start() {
         guard !started else { return }
@@ -810,11 +885,25 @@ final class CallMonitor {
         timer = nil
     }
 
+    func reset() {
+        current = nil
+        lastNotificationAt = .distantPast
+        missedPolls = 0
+        cardOwnerPID = 0
+        if hiddenCard != nil { revealHiddenCallCard(log: false) }
+    }
+
     /// 识别来电通知，返回 true 表示已作为通话事件处理（不再作为普通通知弹出）
     func handleNotification(_ item: NotificationItem) -> Bool {
         guard let parsed = parseCallNotification(item) else { return false }
         lastNotificationAt = Date()
-        let appName = appNames[item.bundleIdentifier] ?? (item.appName.isEmpty ? "语音通话" : item.appName)
+        var appName = appNames[item.bundleIdentifier] ?? (item.appName.isEmpty ? "语音通话" : item.appName)
+        let hint = (item.appName + " " + item.bundleIdentifier).lowercased()
+        if hint.contains("dingtalk") || hint.contains("钉钉") {
+            appName = "钉钉"
+        } else if hint.contains("xinwechat") || hint.contains("wechatappex") || hint.contains("wechat") || hint.contains("微信") {
+            appName = "微信"
+        }
         // 已有同一应用进行中的通话时不重置
         if let existing = current, existing.appName == appName || existing.bundleID == item.bundleIdentifier {
             if existing.phase == .active { return true }
@@ -841,47 +930,35 @@ final class CallMonitor {
     private func parseCallNotification(_ item: NotificationItem) -> (caller: String, callType: String, isVideo: Bool)? {
         let bundle = item.bundleIdentifier
         let appText = (item.appName + " " + bundle).lowercased()
-        let isCallApp = callBundleIDs.contains(bundle) || appText.contains("wechat") || appText.contains("weixin") || appText.contains("dingtalk") || appText.contains("facetime") || appText.contains("钉钉") || appText.contains("微信") || appText.contains("企业微信") || appText.contains("qq") || appText.contains("feishu") || appText.contains("lark") || appText.contains("飞书") || appText.contains("zoom") || appText.contains("腾讯会议")
+        let isCallApp = callBundleIDs.contains(bundle) || appText.contains("wechat") || appText.contains("weixin") || appText.contains("dingtalk") || appText.contains("facetime") || appText.contains("钉钉") || appText.contains("微信") || appText.contains("企业微信") || appText.contains("wecom") || appText.contains("qq") || appText.contains("feishu") || appText.contains("lark") || appText.contains("飞书") || appText.contains("zoom") || appText.contains("腾讯会议")
         guard isCallApp else { return nil }
         let combined = [item.title, item.subtitle, item.body].joined(separator: " ")
         let lower = combined.lowercased()
-        if lower.contains("未接") || lower.contains("missed") || lower.contains("已取消") || lower.contains("已结束") || lower.contains("通话时长") || lower.contains("已拒绝") {
-            return nil
-        }
-        let inviteKeywords = ["邀请你进行语音通话", "邀请你进行视频通话", "邀请你语音通话", "邀请你视频通话", "邀请你加入语音通话", "邀请你加入视频通话", "邀请你加入群聊语音通话", "语音通话来电", "视频通话来电", "来电", "incoming call", "voice call", "video call", "facetime 通话", "facetime 视频", "facetime 音频", "call from"]
-        // 微信 4.x 来电通知常见格式：标题为联系人，正文为 "[视频通话]" / "[语音通话]"
+        let ignoreWords = ["未接", "missed", "已取消", "已结束", "通话时长", "已拒绝", "无人接听", "未应答", "已挂断", "通话结束", "取消通话", "已取消通话", "declined"]
+        if ignoreWords.contains(where: { lower.contains($0) }) { return nil }
+        let inviteKeywords = ["邀请你进行语音通话", "邀请你进行视频通话", "邀请你进行音视频通话", "邀请你音视频通话", "邀请你语音通话", "邀请你视频通话", "邀请你进行通话", "邀请你通话", "邀请你加入语音通话", "邀请你加入视频通话", "邀请你加入群聊语音通话", "发起语音通话", "发起视频通话", "向你发起语音通话", "向你发起视频通话", "语音通话邀请", "视频通话邀请", "语音通话来电", "视频通话来电", "语音呼叫", "视频呼叫", "来电", "incoming call", "voice call", "video call", "facetime 通话", "facetime 视频", "facetime 音频", "call from"]
+        // 微信 4.x 常见格式：标题为联系人，正文为 "[视频通话]" / "[语音通话]"；钉钉也可能使用类似标签或“邀请你...”句式
         let tagCharacters = CharacterSet(charactersIn: "[]【】()（） ")
         let bodyTrim = item.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let bodyTag = bodyTrim.trimmingCharacters(in: tagCharacters)
         let titleTag = item.title.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: tagCharacters)
-        let callTags: Set<String> = ["视频通话", "语音通话", "语音聊天", "视频聊天", "通话中", "正在通话", "视频聊天中", "语音聊天中"]
+        let callTags: Set<String> = ["视频通话", "语音通话", "音视频通话", "语音聊天", "视频聊天", "语音聊天中", "视频聊天中", "语音通话邀请", "视频通话邀请", "通话中", "正在通话"]
         let tagMatched = callTags.contains(bodyTag) || callTags.contains(titleTag)
         let matchedInvite = tagMatched || inviteKeywords.contains(where: { lower.contains($0) }) || callKeywords.contains(where: { lower.contains($0) })
         guard matchedInvite else { return nil }
-        // 普通聊天消息里提到“语音通话”字样时不误判：要求带通话标记、邀请/来电/正在呼叫类措辞
-        let strongKeywords = ["邀请你", "来电", "incoming call", "正在呼叫", "呼叫中", "facetime 通话", "voice call", "video call", "call from"]
+        // 普通聊天消息里提到“语音通话”字样时不误判：要求带通话标签，或邀请/来电/正在呼叫类措辞
+        let strongKeywords = ["邀请你", "来电", "incoming call", "正在呼叫", "呼叫中", "呼叫你", "facetime 通话", "voice call", "video call", "call from", "向你发起", "发起语音通话", "发起视频通话", "语音通话邀请", "视频通话邀请", "语音呼叫", "视频呼叫"]
         guard tagMatched || strongKeywords.contains(where: { lower.contains($0) }) else { return nil }
-        let isVideo = lower.contains("视频")
+        let isVideo = lower.contains("视频") || lower.contains("video") || lower.contains("音视频")
         let callType = isVideo ? "视频通话" : "语音通话"
+        let generic = ["微信", "wechat", "微信 (窗口)", "钉钉", "dingtalk", "企业微信", "wecom", "facetime", "facetime 通话", "qq", "飞书", "lark", "zoom", "腾讯会议", "通知", "新消息", "来电", "语音通话", "视频通话", "音视频通话", "通话"]
         var caller = ""
-        let generic = ["微信", "wechat", "钉钉", "dingtalk", "企业微信", "facetime", "facetime 通话", "qq", "飞书", "通知", "来电", "语音通话", "视频通话"]
         for raw in [item.title, item.subtitle, item.body] {
-            var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if text.isEmpty { continue }
-            let cleaned = text
-                .replacingOccurrences(of: "邀请你进行视频通话", with: "")
-                .replacingOccurrences(of: "邀请你进行语音通话", with: "")
-                .replacingOccurrences(of: "邀请你视频通话", with: "")
-                .replacingOccurrences(of: "邀请你语音通话", with: "")
-                .replacingOccurrences(of: "邀请你加入视频通话", with: "")
-                .replacingOccurrences(of: "邀请你加入语音通话", with: "")
-                .replacingOccurrences(of: "邀请你加入群聊语音通话", with: "")
-                .replacingOccurrences(of: "发起了语音通话", with: "")
-                .replacingOccurrences(of: "发起了视频通话", with: "")
-                .replacingOccurrences(of: "邀请你", with: "")
-                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "：:，,。.!！-—【】[]()（）")))
+            let cleaned = cleanCallerText(raw)
             let lowerClean = cleaned.lowercased()
-            if cleaned.count >= 1 && cleaned.count <= 24 && !generic.contains(where: { lowerClean == $0 || lowerClean.hasPrefix($0 + " ") }) && !cleaned.contains("通话") && !cleaned.contains("邀请") {
+            if cleaned.count >= 1 && cleaned.count <= 24,
+               !generic.contains(where: { lowerClean == $0 || lowerClean.hasPrefix($0 + " ") || lowerClean.hasPrefix($0 + "(") }),
+               !cleaned.contains("通话"), !cleaned.contains("邀请"), !cleaned.contains("来电"), !lowerClean.contains("call") {
                 caller = cleaned
                 break
             }
@@ -890,15 +967,54 @@ final class CallMonitor {
         return (caller, callType, isVideo)
     }
 
+    private func cleanCallerText(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let phrases = [
+            "邀请你进行音视频通话", "邀请你进行语音通话", "邀请你进行视频通话",
+            "邀请你加入群聊语音通话", "邀请你加入语音通话", "邀请你加入视频通话",
+            "邀请你音视频通话", "邀请你语音通话", "邀请你视频通话", "邀请你进行通话", "邀请你通话",
+            "向你发起语音通话", "向你发起视频通话", "发起了语音通话", "发起了视频通话",
+            "发起语音通话", "发起视频通话", "语音通话邀请", "视频通话邀请",
+            "语音通话来电", "视频通话来电", "语音聊天邀请", "视频聊天邀请",
+            "的语音通话邀请", "的视频通话邀请", "的语音通话", "的视频通话", "的音视频通话",
+            "的语音聊天", "的视频聊天", "的来电", "点击接听电话", "点击接听", "点击挂断",
+            "正在呼叫你", "正在呼叫", "呼叫中", "正在通话", "通话中",
+            "语音通话", "视频通话", "音视频通话", "语音聊天", "视频聊天", "来电", "来自", "邀请你"
+        ]
+        for phrase in phrases {
+            text = text.replacingOccurrences(of: phrase, with: "")
+        }
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]【】()（）{}<>《》\"'“”‘’：:，,。.!！?？-—~·|/\\"))
+        text = text.trimmingCharacters(in: trimSet)
+        while text.hasSuffix("的") || text.hasSuffix(":") || text.hasSuffix("：") {
+            text.removeLast()
+            text = text.trimmingCharacters(in: trimSet)
+        }
+        return text
+    }
+
     private func isCallBundle(_ bundle: String) -> Bool {
-        return callBundleIDs.contains(bundle)
+        if callBundleIDs.contains(bundle) { return true }
+        let lower = bundle.lowercased()
+        if lower.contains("helper.renderer") || lower.contains("helper.plugin") || lower.contains("xplayer") || lower.contains("weapp") {
+            return false
+        }
+        if lower.contains("dingtalk") || lower.contains("xinwechat") || lower.contains("wechatappex") || lower.contains("wecom") || lower.contains("wework") || lower.contains("facetime") {
+            return true
+        }
+        if lower == "com.tencent.qq" || lower.contains("tencent.meeting") || lower.contains("wemeet") || lower.contains("zoom.xos") || lower.contains("lark") {
+            return true
+        }
+        return false
     }
 
     private func displayName(for app: NSRunningApplication) -> String {
         let bundle = app.bundleIdentifier ?? ""
         if let named = appNames[bundle] { return named }
         let lower = bundle.lowercased()
+        if lower.contains("dingtalk") || (app.localizedName?.contains("钉钉") == true) { return "钉钉" }
         if lower.contains("flue") || lower.contains("xinwechat") || lower.contains("wechat") || (app.localizedName?.contains("微信") == true) { return "微信" }
+        if lower.contains("wecom") || lower.contains("wework") || (app.localizedName?.contains("企业微信") == true) { return "企业微信" }
         return app.localizedName ?? "通话"
     }
 
@@ -936,10 +1052,11 @@ final class CallMonitor {
         let globalBidirectionalCall = processInputActive && callProcessOutputActive
         let micActive = deviceMicActive || processInputActive
         let outputActive = callProcessOutputActive
-        // 空闲时降低查询频率，避免持续扫描微信/钉钉窗口；通话应用在前台时也做窗口探测
+        let cards = callCardWindows()
+        // 空闲时降低查询频率，避免持续扫描微信/钉钉窗口；通话应用在前台或出现来电卡片时立即探测
         let scanningCall = micActive || cameraActive || current != nil
         let frontCallApp = runningApps.first(where: { $0.bundleIdentifier == frontmostBundle })
-        let canProbe = scanningCall || frontCallApp != nil || pollCounter % 8 == 0
+        let canProbe = scanningCall || frontCallApp != nil || !cards.isEmpty || pollCounter % 8 == 0
         if !canProbe && current == nil { return }
 
         var detected: CallState? = nil
@@ -969,7 +1086,8 @@ final class CallMonitor {
                 if appIsFrontmost && !scanningCall && !titleIsCall && !isFaceTimeApp && isGenericWindow {
                     continue
                 }
-                guard scanningCall || titleIsCall || isFaceTimeApp || appIsFrontmost else { continue }
+                let allowBackgroundProbe = !isGenericWindow || windows.count >= 2
+                guard scanningCall || titleIsCall || isFaceTimeApp || appIsFrontmost || allowBackgroundProbe || !cards.isEmpty else { continue }
                 let nodes = collectAXNodes(root: window, maxNodes: 90, maxDepth: 5)
                 if !isGenericWindow && diagDetail.isEmpty {
                     let sample = nodes.flatMap { $0.allLabels }.filter { !$0.isEmpty }.prefix(16).joined(separator: ",")
@@ -1069,6 +1187,37 @@ final class CallMonitor {
         }
         if detected == nil { detected = fallbackCandidate }
 
+        let matchingCard = cards.first(where: { card in
+            if let current { return card.bundleID == current.bundleID || card.appName == current.appName }
+            return true
+        })
+        if let card = matchingCard {
+            if current == nil || current?.phase == .incoming {
+                cardOwnerPID = card.ownerPID
+                if lastCardSeenAt == .distantPast || now.timeIntervalSince(lastCardSeenAt) > 5 {
+                    Log.write("通话卡片: [\(card.appName)] 检测到来电卡片 frame=\(Int(card.frame.minX)),\(Int(card.frame.minY)) \(Int(card.frame.width))×\(Int(card.frame.height)) owner=\(card.ownerPID) layer=\(card.layer)")
+                }
+                lastCardSeenAt = now
+                // 接管后隐藏原生通话悬浮卡片，只保留灵动岛面板
+                if hiddenCard == nil || now.timeIntervalSince(hiddenCard?.at ?? .distantPast) > 5 {
+                    _ = hideNativeCallCard(card)
+                }
+            }
+        }
+        if detected == nil, let card = matchingCard, current == nil || current?.phase == .incoming {
+            var cardState = CallState(appName: card.appName,
+                                      bundleID: card.bundleID,
+                                      caller: "未知来电",
+                                      callType: "语音通话",
+                                      phase: .incoming,
+                                      isVideo: false,
+                                      pid: runningApps.first(where: { $0.bundleIdentifier == card.bundleID })?.processIdentifier ?? 0)
+            if let existing = current, existing.bundleID == card.bundleID || existing.appName == card.appName {
+                cardState = existing
+            }
+            detected = cardState
+        }
+
         // 已有通话状态但辅助功能没有读到通话窗口时的兜底保持/接通判断
         if let existing = current {
             let appRunning = runningApps.contains(where: { $0.bundleIdentifier == existing.bundleID || $0.processIdentifier == existing.pid })
@@ -1104,6 +1253,12 @@ final class CallMonitor {
                         state.startedAt = existing.startedAt ?? state.startedAt ?? now
                         state.isMuted = existing.isMuted
                         state.speakerOn = existing.speakerOn
+                    } else if existing.phase == .active && state.phase == .incoming {
+                        // 已接通后不因窗口残留的来电按钮退回来电状态
+                        state.phase = .active
+                        state.startedAt = existing.startedAt ?? state.startedAt ?? now
+                        state.isMuted = existing.isMuted
+                        state.speakerOn = existing.speakerOn
                     } else if existing.phase == .incoming && state.phase == .incoming {
                         // 保留通知中解析出的来电方
                         if existing.caller != "未知来电" && (state.caller.isEmpty || state.caller == "未知来电" || state.caller == "\(state.appName) 通话") {
@@ -1120,6 +1275,15 @@ final class CallMonitor {
         // 通知已识别但应用窗口尚未出现（例如全屏来电界面或自定义渲染）：保留来电状态一段时间
         if let existing = current {
             if existing.phase == .incoming {
+                if now.timeIntervalSince(lastCardSeenAt) < 4 {
+                    return
+                }
+                if hiddenCard != nil && now.timeIntervalSince(cardHiddenAt) < 20 {
+                    return
+                }
+                if outputActive && !micActive && !cameraActive {
+                    return
+                }
                 if now.timeIntervalSince(lastNotificationAt) < 30 {
                     return
                 }
@@ -1168,8 +1332,12 @@ final class CallMonitor {
             if previous.phase == .incoming && newValue.phase == .active {
                 Log.write("通话接通显示: [\(newValue.appName)] \(newValue.caller)")
             }
-        } else if newValue == nil, let previous, previous.phase == .active {
-            Log.write("通话结束: [\(previous.appName)] \(previous.caller)")
+        } else if newValue == nil, let previous {
+            if hiddenCard != nil { revealHiddenCallCard(log: false) }
+            cardOwnerPID = 0
+            if previous.phase == .active {
+                Log.write("通话结束: [\(previous.appName)] \(previous.caller)")
+            }
         }
         onChange?(newValue)
     }
@@ -1207,6 +1375,11 @@ final class CallMonitor {
             Log.write("通话操作失败: 当前没有进行中的通话")
             return
         }
+        // 若之前隐藏了原生来电卡片，操作前恢复并等待卡片重新出现
+        if hiddenCard != nil {
+            revealHiddenCallCard()
+            _ = waitForCardWindow(for: state, timeout: 2.0)
+        }
         let keywords: [String]
         switch action {
         case .accept:
@@ -1218,9 +1391,28 @@ final class CallMonitor {
         case .speaker:
             keywords = speakerKeywords
         }
+        let originalCard = matchingCardWindow(for: state)
         var pressed = pressMatchingElement(in: state, keywords: keywords)
         if !pressed {
             pressed = pressMenuItem(bundleID: state.bundleID, pid: state.pid, keywords: keywords)
+        }
+        if pressed, let card = originalCard {
+            // 辅助功能点击后确认卡片是否真的消失；仍存在则继续尝试卡片坐标点击
+            usleep(320_000)
+            if cardStillOnScreen(card.windowID) {
+                Log.write("通话操作校验: [\(state.appName)] 辅助功能点击后来电卡片仍存在，改用卡片点击")
+                pressed = false
+            }
+        }
+        var usedFallback = false
+        if !pressed {
+            switch action {
+            case .accept, .hangup:
+                pressed = clickCallCardUntilEffective(state: state, action: action)
+                usedFallback = pressed
+            default:
+                break
+            }
         }
         let actionName: String
         switch action {
@@ -1230,7 +1422,7 @@ final class CallMonitor {
         case .speaker: actionName = state.speakerOn ? "关闭扬声器" : "切换扬声器"
         }
         guard pressed else {
-            Log.write("通话操作未生效: 未找到\(actionName)控件（[\(state.appName)] \(state.caller)）")
+            Log.write("通话操作未生效: 未找到可用的\(actionName)控件（[\(state.appName)] \(state.caller)），保持当前状态等待重试")
             return
         }
         switch action {
@@ -1238,10 +1430,16 @@ final class CallMonitor {
             state.phase = .active
             state.startedAt = Date()
             current = state
-            Log.write("通话操作: 已接听 [\(state.appName)] \(state.caller)")
+            Log.write("通话操作: 已接听 [\(state.appName)] \(state.caller)\(usedFallback ? "（卡片点击）" : "（控件点击）")")
             onChange?(state)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self, let current = self.current, current.phase == .active, current.bundleID == state.bundleID || current.appName == state.appName else { return }
+                if self.micInUseProvider?() != true && self.cameraInUseProvider?() != true {
+                    Log.write("通话操作校验: 接听后尚未检测到麦克风/摄像头占用，等待通话窗口进一步确认")
+                }
+            }
         case .hangup:
-            Log.write("通话操作: 已挂断 [\(state.appName)] \(state.caller)")
+            Log.write("通话操作: 已挂断 [\(state.appName)] \(state.caller)\(usedFallback ? "（卡片点击）" : "（控件点击）")")
             update(nil)
         case .mute:
             state.isMuted.toggle()
@@ -1256,10 +1454,92 @@ final class CallMonitor {
         }
     }
 
-    private func pressMatchingElement(in state: CallState, keywords: [String]) -> Bool {
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.processIdentifier == state.pid || $0.bundleIdentifier == state.bundleID
+    /// 真实操作微信/钉钉自绘来电卡片：激活应用后按卡片按钮相对位置点击，并验证卡片是否消失，避免假状态
+    private func clickCallCardUntilEffective(state: CallState, action: CallAction) -> Bool {
+        guard action == .accept || action == .hangup || state.phase == .incoming else { return false }
+        if hiddenCard != nil {
+            revealHiddenCallCard()
         }
+        guard var card = waitForCardWindow(for: state, timeout: 2.0) else {
+            Log.write("通话操作未生效: 未找到微信/钉钉来电卡片窗口（[\(state.appName)] \(state.caller)）")
+            return false
+        }
+        // 激活卡片所属进程，避免第一次点击只激活微信/钉钉而未命中按钮
+        if let owner = NSRunningApplication(processIdentifier: card.ownerPID) {
+            if owner.isHidden { owner.unhide() }
+            owner.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            usleep(360_000)
+            if let refreshed = matchingCardWindow(for: state) {
+                card = refreshed
+            }
+        }
+        let baseRel = action == .accept ? CGPoint(x: 0.86, y: 0.75) : CGPoint(x: 0.73, y: 0.75)
+        let offsets: [CGPoint] = [
+            CGPoint(x: 0, y: 0),
+            CGPoint(x: -0.03, y: 0), CGPoint(x: 0.03, y: 0),
+            CGPoint(x: 0, y: -0.04), CGPoint(x: 0, y: 0.04),
+            CGPoint(x: -0.04, y: 0.04), CGPoint(x: 0.04, y: -0.04)
+        ]
+        let actionKeywords: [String] = action == .accept ? incomingKeywords : (rejectKeywords + hangupKeywords)
+        for (index, offset) in offsets.enumerated() {
+            if let refreshed = matchingCardWindow(for: state) { card = refreshed }
+            let frame = card.frame
+            let point = CGPoint(x: frame.minX + frame.width * (baseRel.x + offset.x),
+                                y: frame.minY + frame.height * (baseRel.y + offset.y))
+            // 先尝试系统级坐标命中测试拿到按钮的辅助功能元素并按下，作为真实按钮操作
+            if let element = axElementAt(point) {
+                let chain = axParentChain(from: element, maxDepth: 5)
+                if index == 0 {
+                    Log.write("通话操作按钮元素链: \(axChainSummary(chain))")
+                }
+                for node in chain {
+                    let role = axStringValue(node, kAXRoleAttribute as String)
+                    let labels = [
+                        axStringValue(node, kAXTitleAttribute as String),
+                        axStringValue(node, kAXDescriptionAttribute as String),
+                        axStringValue(node, kAXValueAttribute as String),
+                        axStringValue(node, kAXHelpAttribute as String)
+                    ]
+                    let labelMatch = labels.contains(where: { labelMatches($0, keywords: actionKeywords) })
+                    let actions = axActionNames(node)
+                    if (role == (kAXButtonRole as String) || labelMatch), actions.contains(kAXPressAction as String) {
+                        if axPress(node) {
+                            usleep(260_000)
+                            if !cardStillOnScreen(card.windowID) && matchingCardWindow(for: state) == nil {
+                                Log.write("通话操作: [\(state.appName)] 命中按钮\(action == .accept ? "接听" : "挂断")生效 attempt=\(index + 1)")
+                                return true
+                            }
+                        }
+                    }
+                    if role == (kAXWindowRole as String) || role == (kAXApplicationRole as String) { break }
+                }
+            }
+            _ = clickScreenPoint(point)
+            usleep(260_000)
+            if !cardStillOnScreen(card.windowID) && matchingCardWindow(for: state) == nil {
+                Log.write("通话操作: [\(state.appName)] 来电卡片点击\(action == .accept ? "接听" : "挂断")生效 attempt=\(index + 1) frame=\(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))×\(Int(frame.height)) owner=\(card.ownerPID)")
+                return true
+            }
+        }
+        Log.write("通话操作未生效: [\(state.appName)] 卡片点击后仍然存在 frame=\(Int(card.frame.minX)),\(Int(card.frame.minY)) \(Int(card.frame.width))×\(Int(card.frame.height)) owner=\(card.ownerPID)")
+        return false
+    }
+
+    private func targetApps(for state: CallState) -> [NSRunningApplication] {
+        let stateBundleLower = state.bundleID.lowercased()
+        return NSWorkspace.shared.runningApplications.filter { app in
+            guard let bundle = app.bundleIdentifier else { return false }
+            if app.processIdentifier == state.pid || app.processIdentifier == cardOwnerPID || app.processIdentifier == hiddenCard?.ownerPID || bundle == state.bundleID { return true }
+            let lower = bundle.lowercased()
+            if !stateBundleLower.isEmpty && (lower.hasPrefix(stateBundleLower) || stateBundleLower.hasPrefix(lower)) {
+                return isCallBundle(bundle)
+            }
+            return isCallBundle(bundle) && displayName(for: app) == state.appName
+        }
+    }
+
+    private func pressMatchingElement(in state: CallState, keywords: [String]) -> Bool {
+        let apps = targetApps(for: state)
         for app in apps {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             var value: CFTypeRef?
@@ -1267,15 +1547,21 @@ final class CallMonitor {
                   let windows = value as? [AXUIElement] else { continue }
             for window in windows {
                 let title = axStringValue(window, kAXTitleAttribute as String).lowercased()
-                let nodes = collectAXNodes(root: window, maxNodes: 180, maxDepth: 7)
+                let nodes = collectAXNodes(root: window, maxNodes: 220, maxDepth: 8)
                 let labels = nodes.flatMap { $0.allLabels }
-                let looksCall = callKeywords.contains(where: { title.contains($0) }) || labels.contains(where: { labelMatches($0, keywords: hangupKeywords + incomingKeywords + muteKeywords + speakerKeywords) })
+                let looksCall = callKeywords.contains(where: { title.contains($0) }) || labels.contains(where: { labelMatches($0, keywords: hangupKeywords + incomingKeywords + rejectKeywords + muteKeywords + speakerKeywords) })
                 guard looksCall else { continue }
                 for node in nodes {
-                    if node.role == (kAXButtonRole as String) || node.role == (kAXMenuItemRole as String) || node.role == "AXLink" {
-                        if node.allLabels.contains(where: { labelMatches($0, keywords: keywords) }) {
-                            if axPress(node.element) { return true }
-                        }
+                    guard node.allLabels.contains(where: { labelMatches($0, keywords: keywords) }) else { continue }
+                    let role = node.role
+                    let actionNames = axActionNames(node.element)
+                    let pressable = actionNames.contains(kAXPressAction as String) || actionNames.contains("AXPress")
+                    let interactiveRole = role == (kAXButtonRole as String) || role == "AXLink" || role == (kAXMenuItemRole as String) || role == (kAXRadioButtonRole as String) || role == (kAXCheckBoxRole as String)
+                    if pressable || interactiveRole {
+                        if axPress(node.element) { return true }
+                    }
+                    if interactiveRole || pressable {
+                        if clickElementCenter(node.element, activate: app) { return true }
                     }
                 }
             }
@@ -1284,9 +1570,7 @@ final class CallMonitor {
     }
 
     private func pressMenuItem(bundleID: String, pid: pid_t, keywords: [String]) -> Bool {
-        let apps = NSWorkspace.shared.runningApplications.filter {
-            $0.processIdentifier == pid || $0.bundleIdentifier == bundleID
-        }
+        let apps = targetApps(for: current ?? CallState(appName: "", bundleID: bundleID, caller: "", callType: "", phase: .active, isVideo: false, pid: pid))
         for app in apps {
             let axApp = AXUIElementCreateApplication(app.processIdentifier)
             var value: CFTypeRef?
@@ -1297,6 +1581,329 @@ final class CallMonitor {
             for node in nodes where node.role == (kAXMenuItemRole as String) {
                 if node.allLabels.contains(where: { labelMatches($0, keywords: keywords) }) {
                     if axPress(node.element) { return true }
+                }
+            }
+        }
+        return false
+    }
+
+    private func axActionNames(_ element: AXUIElement) -> [String] {
+        var names: CFArray?
+        guard AXUIElementCopyActionNames(element, &names) == .success, let list = names as? [String] else { return [] }
+        return list
+    }
+
+    private func axFrame(_ element: AXUIElement) -> CGRect? {
+        var posRef: CFTypeRef?
+        var sizeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXPositionAttribute as CFString, &posRef) == .success,
+              AXUIElementCopyAttributeValue(element, kAXSizeAttribute as CFString, &sizeRef) == .success,
+              let posRef, let sizeRef else { return nil }
+        var point = CGPoint.zero
+        var size = CGSize.zero
+        guard AXValueGetValue(posRef as! AXValue, .cgPoint, &point),
+              AXValueGetValue(sizeRef as! AXValue, .cgSize, &size) else { return nil }
+        guard size.width > 1, size.height > 1 else { return nil }
+        return CGRect(origin: point, size: size)
+    }
+
+    private func clickElementCenter(_ element: AXUIElement, activate app: NSRunningApplication?) -> Bool {
+        guard let frame = axFrame(element) else { return false }
+        app?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        usleep(120_000)
+        let point = CGPoint(x: frame.midX, y: frame.midY)
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return false }
+        move.post(tap: .cghidEventTap)
+        usleep(20_000)
+        down.post(tap: .cghidEventTap)
+        usleep(45_000)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func sendKeyFallback(state: CallState, keyCode: CGKeyCode, flags: CGEventFlags) -> Bool {
+        guard let app = targetApps(for: state).first else { return false }
+        app.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        usleep(150_000)
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else { return false }
+        down.flags = flags
+        up.flags = flags
+        down.post(tap: .cghidEventTap)
+        usleep(35_000)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func relatedCallApps(appName: String, bundleID: String, ownerPID: pid_t? = nil) -> [NSRunningApplication] {
+        NSWorkspace.shared.runningApplications.filter { app in
+            if let ownerPID, app.processIdentifier == ownerPID { return true }
+            let bid = (app.bundleIdentifier ?? "").lowercased()
+            let name = (app.localizedName ?? "").lowercased()
+            let exe = (app.executableURL?.lastPathComponent ?? "").lowercased()
+            if appName == "微信" {
+                return bid.contains("xinwechat") || bid.contains("wechatappex") || bid.contains("wechat") || name.contains("wechat") || name.contains("微信") || exe.contains("wechat") || exe.contains("微信")
+            }
+            if appName == "钉钉" {
+                return bid.contains("dingtalk") || name.contains("dingtalk") || name.contains("钉钉") || exe.contains("dingtalk") || exe.contains("钉钉")
+            }
+            return bid == bundleID.lowercased()
+        }
+    }
+
+    private func onScreenWindowCount(for pid: pid_t) -> Int {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return 0 }
+        var count = 0
+        for w in list {
+            guard let owner = (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value, owner == pid else { continue }
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            guard alpha > 0.05 else { continue }
+            if let b = w[kCGWindowBounds as String] as? [String: Any],
+               let width = (b["Width"] as? NSNumber)?.doubleValue,
+               let height = (b["Height"] as? NSNumber)?.doubleValue {
+                if width >= 50 && height >= 20 { count += 1 }
+            }
+        }
+        return count
+    }
+
+    private func cardStillOnScreen(_ windowID: CGWindowID) -> Bool {
+        guard windowID != 0, let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return false }
+        for w in list {
+            let wid = (w[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? 0
+            let alpha = (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1
+            if wid == windowID && alpha > 0.05 { return true }
+        }
+        return false
+    }
+
+    private func sendHideAppShortcut() -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let down = CGEvent(keyboardEventSource: source, virtualKey: 4, keyDown: true),
+              let up = CGEvent(keyboardEventSource: source, virtualKey: 4, keyDown: false) else { return false }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.post(tap: .cghidEventTap)
+        usleep(35_000)
+        up.post(tap: .cghidEventTap)
+        return true
+    }
+
+    private func axElementAt(_ point: CGPoint) -> AXUIElement? {
+        let systemWide = AXUIElementCreateSystemWide()
+        var element: AXUIElement?
+        let rc = AXUIElementCopyElementAtPosition(systemWide, Float(point.x), Float(point.y), &element)
+        return rc == .success ? element : nil
+    }
+
+    private func axParentChain(from element: AXUIElement, maxDepth: Int = 8) -> [AXUIElement] {
+        var chain: [AXUIElement] = [element]
+        var current = element
+        for _ in 0..<maxDepth {
+            var parentRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(current, "AXParent" as CFString, &parentRef) == .success, let parentRef else { break }
+            let parent = parentRef as! AXUIElement
+            chain.append(parent)
+            current = parent
+        }
+        return chain
+    }
+
+    private func axChainSummary(_ chain: [AXUIElement]) -> String {
+        chain.prefix(5).map { node in
+            let role = axStringValue(node, kAXRoleAttribute as String)
+            let sub = axStringValue(node, kAXSubroleAttribute as String)
+            let title = axStringValue(node, kAXTitleAttribute as String)
+            let desc = axStringValue(node, kAXDescriptionAttribute as String)
+            var frameText = ""
+            if let f = axFrame(node) { frameText = "\(Int(f.width))×\(Int(f.height))" }
+            return "\(role)/\(sub)[\(title.isEmpty ? desc : title)]\(frameText)"
+        }.joined(separator: " < ")
+    }
+
+    private func hideNativeCallCard(_ card: CallCardWindow) -> Bool {
+        let related = relatedCallApps(appName: card.appName, bundleID: card.bundleID, ownerPID: card.ownerPID)
+        // 0) 通过系统级坐标命中测试获取卡片真实辅助功能元素链，优先只隐藏卡片窗口本身（保证可恢复）
+        if let element = axElementAt(CGPoint(x: card.frame.midX, y: card.frame.midY)) {
+            let chain = axParentChain(from: element)
+            Log.write("原生通话卡片辅助功能链: \(axChainSummary(chain))")
+            for node in chain {
+                let role = axStringValue(node, kAXRoleAttribute as String)
+                guard role == (kAXWindowRole as String) || role.contains("Window") else { continue }
+                var hiddenSettable = DarwinBoolean(false)
+                var minimizedSettable = DarwinBoolean(false)
+                AXUIElementIsAttributeSettable(node, kAXHiddenAttribute as CFString, &hiddenSettable)
+                AXUIElementIsAttributeSettable(node, kAXMinimizedAttribute as CFString, &minimizedSettable)
+                var minimizedRC: AXError = .attributeUnsupported
+                if minimizedSettable.boolValue {
+                    minimizedRC = AXUIElementSetAttributeValue(node, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                    usleep(320_000)
+                    if !cardStillOnScreen(card.windowID) {
+                        hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: nil, hiddenWindow: node, at: Date())
+                        cardHiddenAt = Date()
+                        Log.write("原生通话卡片已隐藏: [\(card.appName)] 窗口最小化 rc=\(minimizedRC.rawValue)")
+                        return true
+                    }
+                }
+                let hiddenRC = hiddenSettable.boolValue ? AXUIElementSetAttributeValue(node, kAXHiddenAttribute as CFString, kCFBooleanTrue) : .attributeUnsupported
+                if hiddenRC == .success { usleep(200_000) }
+                if !cardStillOnScreen(card.windowID) {
+                    hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: nil, hiddenWindow: node, at: Date())
+                    cardHiddenAt = Date()
+                    Log.write("原生通话卡片已隐藏: [\(card.appName)] 命中测试窗口 rc=\(hiddenRC.rawValue)")
+                    return true
+                }
+                Log.write("卡片窗口无法单独隐藏: role=\(role) hiddenSettable=\(hiddenSettable.boolValue) hiddenRC=\(hiddenRC.rawValue) minSettable=\(minimizedSettable.boolValue) minRC=\(minimizedRC.rawValue)")
+            }
+        }
+        var axSummary: [String] = []
+        // 1) 若卡片对应辅助功能窗口，直接设置 AXHidden / AXMinimized，并确认窗口确实从屏幕消失
+        for app in related {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
+                  let windows = value as? [AXUIElement] else { continue }
+            for window in windows {
+                guard let frame = axFrame(window) else { continue }
+                if axSummary.count < 4 { axSummary.append("\(app.processIdentifier):\(Int(frame.minX)),\(Int(frame.minY)) \(Int(frame.width))×\(Int(frame.height))") }
+                let sameFrame = abs(frame.minX - card.frame.minX) < 45 && abs(frame.minY - card.frame.minY) < 45
+                    && abs(frame.width - card.frame.width) < 60 && abs(frame.height - card.frame.height) < 60
+                let ownerOnly = app.processIdentifier == card.ownerPID && windows.count == 1 && !isGenericCallWindowTitle(axStringValue(window, kAXTitleAttribute as String).lowercased(), genericTitles: ["微信", "微信 (窗口)", "wechat", "钉钉", "dingtalk"])
+                if sameFrame || ownerOnly {
+                    _ = AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
+                    usleep(300_000)
+                    if cardStillOnScreen(card.windowID) {
+                        _ = AXUIElementSetAttributeValue(window, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+                        usleep(200_000)
+                    }
+                    if !cardStillOnScreen(card.windowID) {
+                        hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: nil, hiddenWindow: window, at: Date())
+                        cardHiddenAt = Date()
+                        Log.write("原生通话卡片已隐藏: [\(card.appName)] AX窗口")
+                        return true
+                    }
+                }
+            }
+        }
+        // 2) 优先使用应用隐藏（可逆），其次辅助功能隐藏，均验证卡片已经从屏幕移除
+        if let ownerApp = related.first(where: { $0.processIdentifier == card.ownerPID }) ?? NSRunningApplication(processIdentifier: card.ownerPID) {
+            let axApp = AXUIElementCreateApplication(ownerApp.processIdentifier)
+            let wasHidden = ownerApp.isHidden
+            let hideRC = wasHidden ? false : ownerApp.hide()
+            if hideRC && !cardStillOnScreen(card.windowID) {
+                hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: card.ownerPID, hiddenWindow: nil, at: Date())
+                cardHiddenAt = Date()
+                Log.write("原生通话卡片已隐藏: [\(card.appName)] 隐藏应用 pid=\(card.ownerPID)")
+                return true
+            }
+            let axRC = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanTrue)
+            if !cardStillOnScreen(card.windowID) {
+                hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: card.ownerPID, hiddenWindow: nil, at: Date())
+                cardHiddenAt = Date()
+                Log.write("原生通话卡片已隐藏: [\(card.appName)] AX隐藏进程 pid=\(card.ownerPID)")
+                return true
+            }
+            // 3) 激活卡片所属应用后发送 Cmd+H
+            ownerApp.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            usleep(180_000)
+            _ = sendHideAppShortcut()
+            usleep(250_000)
+            if !cardStillOnScreen(card.windowID) {
+                hiddenCard = HiddenCallCard(appName: card.appName, bundleID: card.bundleID, frame: card.frame, ownerPID: card.ownerPID, windowID: card.windowID, originalAlpha: 1.0, hiddenAppPID: card.ownerPID, hiddenWindow: nil, at: Date())
+                cardHiddenAt = Date()
+                Log.write("原生通话卡片已隐藏: [\(card.appName)] 隐藏应用快捷键 pid=\(card.ownerPID)")
+                return true
+            }
+            Log.write("原生通话卡片隐藏失败: [\(card.appName)] owner=\(card.ownerPID) windows=\(onScreenWindowCount(for: card.ownerPID)) hideRC=\(hideRC) axRC=\(axRC.rawValue) ax=[\(axSummary.joined(separator: " | "))]")
+            return false
+        }
+        Log.write("原生通话卡片隐藏失败: [\(card.appName)] owner=\(card.ownerPID) 未找到进程")
+        return false
+    }
+
+    private func revealHiddenCallCard(log: Bool = true) {
+        guard let hidden = hiddenCard else { return }
+        hiddenCard = nil
+        cardHiddenAt = .distantPast
+        var detail = ""
+        if let appPID = hidden.hiddenAppPID {
+            let axApp = AXUIElementCreateApplication(appPID)
+            let rc = AXUIElementSetAttributeValue(axApp, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            let app = NSRunningApplication(processIdentifier: appPID)
+            let unhid = app?.unhide() ?? false
+            app?.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+            detail = " axRC=\(rc.rawValue) unhide=\(unhid)"
+        }
+        if let window = hidden.hiddenWindow {
+            AXUIElementSetAttributeValue(window, kAXHiddenAttribute as CFString, kCFBooleanFalse)
+            AXUIElementSetAttributeValue(window, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        usleep(220_000)
+        if log {
+            Log.write("原生通话卡片已恢复: [\(hidden.appName)] 窗口ID=\(hidden.windowID)\(detail)")
+        }
+    }
+
+    private func matchingCardWindow(for state: CallState) -> CallCardWindow? {
+        callCardWindows().first(where: { $0.bundleID == state.bundleID || $0.appName == state.appName })
+    }
+
+    private func waitForCardWindow(for state: CallState, timeout: TimeInterval) -> CallCardWindow? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let card = matchingCardWindow(for: state) { return card }
+            usleep(90_000)
+        } while Date() < deadline
+        return matchingCardWindow(for: state)
+    }
+
+    private func clickScreenPoint(_ point: CGPoint, toPID pid: pid_t? = nil) -> Bool {
+        guard let source = CGEventSource(stateID: .hidSystemState),
+              let move = CGEvent(mouseEventSource: source, mouseType: .mouseMoved, mouseCursorPosition: point, mouseButton: .left),
+              let down = CGEvent(mouseEventSource: source, mouseType: .leftMouseDown, mouseCursorPosition: point, mouseButton: .left),
+              let up = CGEvent(mouseEventSource: source, mouseType: .leftMouseUp, mouseCursorPosition: point, mouseButton: .left) else { return false }
+        if let pid {
+            move.postToPid(pid)
+            usleep(20_000)
+            down.postToPid(pid)
+            usleep(45_000)
+            up.postToPid(pid)
+        } else {
+            move.post(tap: .cghidEventTap)
+            usleep(20_000)
+            down.post(tap: .cghidEventTap)
+            usleep(45_000)
+            up.post(tap: .cghidEventTap)
+        }
+        return true
+    }
+
+    /// 微信/钉钉通话窗口可能完全自绘、辅助功能树读不到按钮：按小窗口底部按钮布局做坐标兜底
+    private func closeCallWindowFallback(state: CallState) -> Bool {
+        let genericTitles: Set<String> = ["微信", "微信 (窗口)", "wechat", "钉钉", "dingtalk", "企业微信", "wecom", "qq", "飞书", "lark", "zoom", "腾讯会议", "facetime", "facetime 通话", ""]
+        for app in targetApps(for: state) {
+            let axApp = AXUIElementCreateApplication(app.processIdentifier)
+            var value: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute as CFString, &value) == .success,
+                  let windows = value as? [AXUIElement] else { continue }
+            for window in windows {
+                let title = axStringValue(window, kAXTitleAttribute as String).lowercased()
+                let nodes = collectAXNodes(root: window, maxNodes: 140, maxDepth: 6)
+                let labels = nodes.flatMap { $0.allLabels }
+                let callLike = callKeywords.contains(where: { title.contains($0) }) ||
+                    labels.contains(where: { labelMatches($0, keywords: hangupKeywords + incomingKeywords + rejectKeywords + muteKeywords + speakerKeywords) }) ||
+                    (!isGenericCallWindowTitle(title, genericTitles: genericTitles) && windows.count >= 2)
+                guard callLike else { continue }
+                var closeRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(window, kAXCloseButtonAttribute as CFString, &closeRef) == .success,
+                   let closeRef {
+                    let button = closeRef as! AXUIElement
+                    if axPress(button) { return true }
+                    if clickElementCenter(button, activate: app) { return true }
                 }
             }
         }

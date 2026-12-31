@@ -170,6 +170,11 @@ enum StateFile {
             "notificationCount": model.notifications.count,
             "notificationApp": model.notifications.first?.appName ?? "",
             "notificationTitle": model.notifications.first?.title ?? "",
+            "updatePhase": String(describing: model.update.phase),
+            "updateCurrent": model.update.currentVersion,
+            "updateLatest": model.update.latestVersion,
+            "updateProgress": model.update.progress,
+            "updateDownloadedPath": model.update.downloadedPath ?? "",
             "screens": screens,
             "windows": windows
         ]

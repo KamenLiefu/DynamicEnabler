@@ -28,6 +28,7 @@ final class IslandModel: ObservableObject {
     @Published var callActionsVisible: Bool = false
     @Published var timerActionsVisible: Bool = false
     @Published var notifications: [NotificationItem] = []
+    @Published var update = UpdateState()
     @Published var notificationPermission: NotificationAccess = .unknown
     @Published var accessibilityAccess: NotificationAccess = .unknown
     @Published var layout: IslandLayout = .notch
@@ -69,6 +70,7 @@ final class IslandModel: ObservableObject {
 
     func defaultExpandedKind(at now: Date = Date()) -> ExpandedKind {
         if let t = activeTransient(at: now) { return t.expandedKind }
+        if call != nil { return .call }
         if recording != nil { return .recording }
         if timer.finished { return .timerFinished }
         if timer.isActive { return .timer }
@@ -87,6 +89,7 @@ final class IslandModel: ObservableObject {
     var compactKind: ExpandedKind? {
         let now = Date()
         if let t = activeTransient(at: now) { return t.expandedKind }
+        if call != nil { return .call }
         if recording != nil { return .recording }
         if timer.finished || timer.isActive { return timer.finished ? .timerFinished : .timer }
         if media.hasInfo { return .media }
@@ -109,6 +112,8 @@ final class IslandModel: ObservableObject {
             newPresentation = .expanded
         } else if let activeTransient {
             newPresentation = activeTransient.minimal ? .minimal : .compact
+        } else if call != nil {
+            newPresentation = .compact
         } else if timer.isActive {
             newPresentation = .compact
         } else if media.hasInfo && media.isPlaying {
@@ -134,7 +139,7 @@ final class IslandModel: ObservableObject {
             case .notification:
                 if notifications.isEmpty { expandedKind = .overview }
             case .call:
-                expandedKind = .overview
+                if call == nil { expandedKind = .overview }
             case .focus:
                 if !focus.active { expandedKind = .overview }
             case .privacy:
@@ -778,17 +783,35 @@ final class IslandModel: ObservableObject {
     // MARK: - 通话
 
     func applyCall(_ incoming: CallState?) {
-        // 通话功能已移除：不再接收或展示视频/语音通话状态
-        if call != nil || expandedKind == .call {
-            call = nil
+        let previous = call
+        guard incoming != previous else { return }
+        call = incoming
+        if let new = incoming {
+            switch new.phase {
+            case .incoming:
+                callActionsVisible = false
+                callAutoCollapseAt = nil
+                expandedKind = .call
+                isExpanded = true
+            case .active:
+                if previous?.phase == .incoming {
+                    callAutoCollapseAt = Date().addingTimeInterval(5.0)
+                    expandedKind = .call
+                    isExpanded = true
+                } else if previous == nil {
+                    // 直接检测到已接通通话（用户主动拨打或窗口检测）：紧凑显示
+                    callAutoCollapseAt = nil
+                }
+            }
+        } else {
             callActionsVisible = false
             callAutoCollapseAt = nil
             if expandedKind == .call {
                 expandedKind = .overview
                 isExpanded = false
             }
-            recompute()
         }
+        recompute()
     }
 
     func showCallActions() {
@@ -824,6 +847,11 @@ final class IslandModel: ObservableObject {
     }
 
     // MARK: - 专注 / 隐私 / 热点 / AirPods / 录屏
+
+    func applyUpdate(_ state: UpdateState) {
+        guard update != state else { return }
+        update = state
+    }
 
     func applyFocus(_ state: FocusState) {
         guard focus != state else { return }

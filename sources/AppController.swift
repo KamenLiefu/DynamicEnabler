@@ -43,6 +43,8 @@ final class AppController: NSObject {
     private let notificationMonitor = NotificationMonitor()
     private var bannerMonitor: NotificationBannerMonitor!
     private let systemMonitor = SystemStatusMonitor()
+    private var callMonitor: CallMonitor!
+    private var updateChecker: UpdateChecker!
     private var recentInstantNotifications: [(full: String, content: String, at: Date)] = []
     private var specsCancellable: AnyCancellable?
     private var activityToken: NSObjectProtocol?
@@ -57,6 +59,7 @@ final class AppController: NSObject {
     private var menuDisplayItems: [DisplaysMode: NSMenuItem] = [:]
     private var menuAutostartItem: NSMenuItem?
     private var menuNotificationItem: NSMenuItem?
+    private var menuUpdateItem: NSMenuItem?
     private var menuSIPItem: NSMenuItem?
     private var menuGeometryItem: NSMenuItem?
 
@@ -216,6 +219,29 @@ final class AppController: NSObject {
             "com.tencent.WeWorkMac",
             "com.apple.MobileSMS"
         ])
+        callMonitor = CallMonitor()
+        callMonitor.onChange = { [weak self] state in
+            guard let self else { return }
+            self.model.applyCall(state)
+            StateFile.write(model: self.model)
+        }
+        callMonitor.micInUseProvider = { [weak self] in
+            self?.systemMonitor.micInUse ?? false
+        }
+        callMonitor.cameraInUseProvider = { [weak self] in
+            self?.systemMonitor.cameraInUse ?? false
+        }
+        callMonitor.diagnosticProvider = { [weak self] in
+            self?.systemMonitor.audioDiagnosticSummary() ?? ""
+        }
+        callMonitor.audioActivityProvider = { [weak self] bundle in
+            self?.systemMonitor.callAudioActivity(for: bundle) ?? (input: false, output: false)
+        }
+        model.callActionHandler = { [weak self] action in
+            guard let self else { return }
+            self.callMonitor.perform(action)
+            StateFile.write(model: self.model)
+        }
         systemMonitor.onAirPodsConnected = { [weak self] name in
             self?.model.showAirPodsConnected(name: name)
         }
@@ -235,6 +261,15 @@ final class AppController: NSObject {
             self?.model.applyExternalRecording(active: active)
         }
         systemMonitor.start()
+        callMonitor.start()
+        updateChecker = UpdateChecker()
+        updateChecker.onStateChange = { [weak self] state in
+            guard let self else { return }
+            self.model.applyUpdate(state)
+            self.updateMenuStates()
+            StateFile.write(model: self.model)
+        }
+        updateChecker.start()
         setupStatusItem()
         notificationMonitor.start()
         bannerMonitor.start()
@@ -331,6 +366,8 @@ final class AppController: NSObject {
         lyricsService?.stop()
         notificationMonitor.stop()
         bannerMonitor?.stop()
+        callMonitor?.stop()
+        updateChecker?.stop()
         systemMonitor.stop()
         brightnessMonitor.stop()
         volumeMonitor.stop()
@@ -394,6 +431,11 @@ final class AppController: NSObject {
 
         menu.addItem(.separator())
 
+        let update = NSMenuItem(title: "检查 GitHub 更新", action: #selector(menuUpdateAction), keyEquivalent: "")
+        update.target = self
+        menu.addItem(update)
+        menuUpdateItem = update
+
         let autostart = NSMenuItem(title: "登录时自动启动", action: #selector(menuToggleAutostart), keyEquivalent: "")
         autostart.target = self
         menu.addItem(autostart)
@@ -433,6 +475,8 @@ final class AppController: NSObject {
             item.state = model.displaysMode == mode ? .on : .off
         }
         menuAutostartItem?.state = LoginItem.isEnabled ? .on : .off
+        menuUpdateItem?.title = model.update.menuTitle
+        menuUpdateItem?.isEnabled = model.update.phase != .checking && model.update.phase != .downloading
         let accessibilityGranted = AXIsProcessTrusted()
         let fdaState = model.notificationPermission
         if accessibilityGranted && fdaState == .granted {
@@ -482,6 +526,23 @@ final class AppController: NSObject {
 
     @objc private func menuToggleAutostart() {
         setAutostart(!LoginItem.isEnabled)
+    }
+
+    @objc private func menuUpdateAction() {
+        handleUpdateAction()
+    }
+
+    private func handleUpdateAction() {
+        switch model.update.phase {
+        case .downloaded:
+            updateChecker.openDownloaded()
+        case .available where model.update.downloadURL == nil:
+            updateChecker.openReleasePage()
+        case .checking, .downloading:
+            break
+        default:
+            updateChecker.check(manual: true)
+        }
     }
 
     private func missingPermissionState() -> (accessibility: Bool, fullDiskAccess: Bool) {
@@ -656,6 +717,15 @@ final class AppController: NSObject {
             if let enabled = payload["enabled"] as? Bool {
                 setAutostart(enabled)
             }
+        case "diag-call":
+            callMonitor?.logDiagnostics()
+            systemMonitor.logAudioDiagnostics()
+        case "check-update":
+            updateChecker?.check(manual: true)
+        case "open-update":
+            updateChecker?.openDownloaded()
+        case "update-state":
+            Log.write("更新状态: \(model.update.summary)")
         case "refresh":
             refreshAll(showLog: true)
         case "quit":
@@ -703,6 +773,34 @@ final class AppController: NSObject {
             model.startDemoAirDrop(expanded: false)
         case "notification", "notify":
             model.startDemoNotification()
+        case "call":
+            model.applyCall(CallState(appName: "微信", bundleID: "com.tencent.xinWeChat", caller: "张三", callType: "语音通话", phase: .incoming, isVideo: false))
+        case "call-active":
+            model.applyCall(CallState(appName: "钉钉", bundleID: "com.alibaba.DingTalkMac", caller: "李四", callType: "视频通话", phase: .active, startedAt: Date().addingTimeInterval(-65), isVideo: true))
+        case "call-notify":
+            let item = NotificationItem(id: "demo-call-\(UUID().uuidString)",
+                                        bundleIdentifier: "com.tencent.xinWeChat",
+                                        appName: "微信",
+                                        title: "KALI",
+                                        subtitle: "",
+                                        body: "[视频通话]",
+                                        deliveredAt: Date(),
+                                        appIcon: nil)
+            if callMonitor?.handleNotification(item) != true {
+                Log.write("调试: 微信通话通知未被识别")
+            }
+        case "call-dingtalk":
+            let item = NotificationItem(id: "demo-call-\(UUID().uuidString)",
+                                        bundleIdentifier: "com.alibaba.DingTalkMac",
+                                        appName: "钉钉",
+                                        title: "王五",
+                                        subtitle: "",
+                                        body: "邀请你进行语音通话",
+                                        deliveredAt: Date(),
+                                        appIcon: nil)
+            if callMonitor?.handleNotification(item) != true {
+                Log.write("调试: 钉钉通话通知未被识别")
+            }
         case "focus":
             model.applyFocus(FocusState(active: true, name: "工作"))
         case "privacy":
@@ -717,6 +815,7 @@ final class AppController: NSObject {
             model.applyHotspot(active: true, name: "iPhone 个人热点")
         case "stop":
             model.stopAllDemos()
+            callMonitor?.reset()
         default:
             Log.write("未知演示类型: \(rawKind)")
         }
@@ -1003,7 +1102,10 @@ final class AppController: NSObject {
     }
 
     private func triggerLongPress() {
-        if model.timer.isActive && !model.timer.finished {
+        if model.call != nil {
+            model.showCallActions()
+            Log.write("长按: 显示通话操作（挂断 / 静音 / 扬声器）")
+        } else if model.timer.isActive && !model.timer.finished {
             model.showTimerQuickActions()
             Log.write("长按: 显示计时器快捷操作（暂停 / 取消）")
         }
@@ -1068,7 +1170,17 @@ final class AppController: NSObject {
             model.showVolumePanel()
         case .openNotificationPrivacy:
             menuNotificationPrivacy()
-        case .callAccept, .callHangup, .callMute, .callSpeaker, .progress, .volumeSlider, .brightnessSlider:
+        case .callAccept:
+            model.acceptCallFromUI()
+        case .callHangup:
+            model.hangupCallFromUI()
+        case .callMute:
+            model.toggleCallMuteFromUI()
+        case .callSpeaker:
+            model.toggleCallSpeakerFromUI()
+        case .updateAction:
+            handleUpdateAction()
+        case .progress, .volumeSlider, .brightnessSlider:
             break
         }
         StateFile.write(model: model)
@@ -1182,6 +1294,8 @@ final class AppController: NSObject {
                 if model.isExpanded {
                     if model.expandedKind == .notification {
                         model.releaseNotificationAfterHover()
+                    } else if model.expandedKind == .call && model.call?.phase == .incoming {
+                        // 来电面板保持展开，直到接听/挂断或用户主动收起
                     } else {
                         model.collapse()
                         Log.write("鼠标离开: 自动收起")
@@ -1224,6 +1338,10 @@ extension AppController: NSMenuDelegate {
         pruneInstantNotifications()
         let fingerprint = notificationFingerprints(item)
         recentInstantNotifications.append((fingerprint.full, fingerprint.content, Date()))
+        if callMonitor?.handleNotification(item) == true {
+            StateFile.write(model: self.model)
+            return
+        }
         model.receiveNotification(item)
         StateFile.write(model: self.model)
     }
@@ -1244,6 +1362,10 @@ extension AppController: NSMenuDelegate {
         if let separator = item.id.lastIndex(of: "|") {
             let rawID = String(item.id[item.id.index(after: separator)...])
             bannerMonitor?.seedExistingBannerIDs([rawID])
+        }
+        if callMonitor?.handleNotification(item) == true {
+            StateFile.write(model: self.model)
+            return
         }
         model.receiveNotification(item)
         StateFile.write(model: self.model)
