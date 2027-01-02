@@ -757,6 +757,9 @@ final class CallMonitor {
     private var started = false
     private var current: CallState?
     private var lastNotificationAt = Date.distantPast
+    private var lastNotificationAppName = ""
+    private var lastRejectedCardSignature = ""
+    private var lastRejectedCardAt = Date.distantPast
     private var lastCardSeenAt = Date.distantPast
     private var missedPolls = 0
     private var pollCounter = 0
@@ -888,6 +891,9 @@ final class CallMonitor {
     func reset() {
         current = nil
         lastNotificationAt = .distantPast
+        lastNotificationAppName = ""
+        lastRejectedCardSignature = ""
+        lastRejectedCardAt = .distantPast
         missedPolls = 0
         cardOwnerPID = 0
         if hiddenCard != nil { revealHiddenCallCard(log: false) }
@@ -912,6 +918,7 @@ final class CallMonitor {
             }
         }
         let runningPID = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == item.bundleIdentifier })?.processIdentifier ?? 0
+        lastNotificationAppName = appName
         let state = CallState(appName: appName,
                               bundleID: item.bundleIdentifier,
                               caller: parsed.caller,
@@ -1035,6 +1042,44 @@ final class CallMonitor {
         return false
     }
 
+    /// 校验几何候选窗口是否真的是来电悬浮卡片，避免把钉钉/微信的图片、视频、表情等普通浮窗当成来电。
+    private func validateCallCard(_ card: CallCardWindow, micActive: Bool, cameraActive: Bool, now: Date) -> (accepted: Bool, reason: String) {
+        var roles: [String] = []
+        var labels: [String] = []
+        if let element = axElementAt(CGPoint(x: card.frame.midX, y: card.frame.midY)) {
+            let chain = axParentChain(from: element, maxDepth: 8)
+            for node in chain {
+                roles.append(axStringValue(node, kAXRoleAttribute as String))
+                for attr in [kAXTitleAttribute as String, kAXDescriptionAttribute as String, kAXValueAttribute as String, kAXHelpAttribute as String] {
+                    let value = axStringValue(node, attr)
+                    if !value.isEmpty { labels.append(value) }
+                }
+            }
+        }
+        let combined = labels.joined(separator: " ").lowercased()
+        let cardCallKeywords = ["接听", "挂断", "拒绝", "语音通话", "视频通话", "音视频通话", "通话中", "正在通话", "邀请你", "来电", "incoming call", "answer", "decline", "hang up", "hangup", "end call", "voice call", "video call"]
+        let hasCallText = cardCallKeywords.contains(where: { combined.contains($0) })
+        let looksLikeContentList = roles.contains(where: { role in
+            role == (kAXTableRole as String) || role == "AXOutline" || role == (kAXScrollAreaRole as String) || role == "AXCell"
+        })
+        let recentNotification = lastNotificationAppName == card.appName && now.timeIntervalSince(lastNotificationAt) < 20
+        let appAudio: (input: Bool, output: Bool) = audioActivityProvider?(card.bundleID) ?? (input: false, output: false)
+        let hasAudioEvidence = appAudio.input || appAudio.output || micActive || cameraActive
+
+        if card.layer > 0 {
+            // 独立的高图层悬浮窗（微信真实来电卡片实测 layer=8）。若明显是表格/滚动列表内容且无任何通话特征，也排除。
+            if looksLikeContentList && !hasCallText && !hasAudioEvidence && !recentNotification {
+                return (false, "高图层浮窗为列表/滚动内容且无通话特征")
+            }
+            return (true, "")
+        }
+        // layer=0 属于普通应用窗口层（钉钉的图片/视频/表情浮窗常为 AXFloatingWindow 且 layer=0），必须有真实通话证据
+        if hasCallText { return (true, "") }
+        if hasAudioEvidence { return (true, "") }
+        if recentNotification { return (true, "") }
+        return (false, "普通窗口层且无通话文案、音频占用或来电通知")
+    }
+
     private func poll() {
         let now = Date()
         let deviceMicActive = micInUseProvider?() ?? false
@@ -1062,7 +1107,25 @@ final class CallMonitor {
         let globalBidirectionalCall = processInputActive && callProcessOutputActive
         let micActive = deviceMicActive || processInputActive
         let outputActive = callProcessOutputActive
-        let cards = callCardWindows()
+        let rawCards = callCardWindows()
+        var cards: [CallCardWindow] = []
+        if rawCards.isEmpty {
+            lastRejectedCardSignature = ""
+        } else {
+            for card in rawCards {
+                let verdict = validateCallCard(card, micActive: micActive, cameraActive: cameraActive, now: now)
+                if verdict.accepted {
+                    cards.append(card)
+                } else {
+                    let signature = "\(card.appName)|\(card.ownerPID)|\(card.layer)|\(Int(card.frame.minX)),\(Int(card.frame.minY)),\(Int(card.frame.width)),\(Int(card.frame.height))"
+                    if signature != lastRejectedCardSignature || now.timeIntervalSince(lastRejectedCardAt) > 60 {
+                        lastRejectedCardSignature = signature
+                        lastRejectedCardAt = now
+                        Log.write("忽略非通话候选窗口: [\(card.appName)] frame=\(Int(card.frame.minX)),\(Int(card.frame.minY)) \(Int(card.frame.width))×\(Int(card.frame.height)) layer=\(card.layer) 原因=\(verdict.reason)")
+                    }
+                }
+            }
+        }
         // 空闲时降低查询频率，避免持续扫描微信/钉钉窗口；通话应用在前台或出现来电卡片时立即探测
         let scanningCall = micActive || cameraActive || current != nil
         let frontCallApp = runningApps.first(where: { $0.bundleIdentifier == frontmostBundle })

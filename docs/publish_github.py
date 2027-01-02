@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""将 DynamicEnabler v0.0.6 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
+"""将 DynamicEnabler v0.0.7 发布到 GitHub（创建公开仓库、上传源码、创建 Release 并上传 DMG）。
 
 用法：
     cd DynamicEnabler
@@ -24,7 +24,7 @@ API = "https://api.github.com"
 UPLOAD = "https://uploads.github.com"
 OWNER = "KamenLiefu"
 REPO = "DynamicEnabler"
-VERSION = "0.0.6"
+VERSION = "0.0.7"
 TAG = "v" + VERSION
 DMG_NAME = "DynamicEnabler-" + VERSION + ".dmg"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
